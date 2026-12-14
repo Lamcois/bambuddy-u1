@@ -24,6 +24,8 @@ PRINTER_MODEL_MAP = {
     "Bambu Lab H2S": "H2S",
     "Bambu Lab X2D": "X2D",
     "Bambu Lab A2L": "A2L",
+    "Snapmaker U1": "U1",
+    "U1": "U1",
 }
 
 # Map from printer_model_id (internal codes in slice_info.config) to short names
@@ -61,6 +63,9 @@ PRINTER_MODEL_ID_MAP = {
     "O1C": "H2C",
     "O1C2": "H2C",
     "O1S": "H2S",
+    # Snapmaker U1
+    "Snapmaker U1": "U1",
+    "U1": "U1",
 }
 
 
@@ -457,9 +462,10 @@ def is_gcode_compatible(sliced_for_model: str | None, target_model: str | None) 
         return True
 
     def _norm(model: str) -> str:
-        # Internal codes (e.g. "C11") → short names first, so "C11" vs "X1C"
-        # compares equal instead of leaning on family membership.
-        resolved = PRINTER_MODEL_ID_MAP.get(model.strip(), model)
+        # Internal codes (e.g. "C11") and full display names (e.g. "Bambu Lab A1")
+        # → short names first, so "Bambu Lab A1" vs "A1" compares equal.
+        cleaned = model.strip()
+        resolved = PRINTER_MODEL_ID_MAP.get(cleaned) or PRINTER_MODEL_MAP.get(cleaned) or cleaned
         return resolved.strip().upper().replace(" ", "").replace("-", "")
 
     a = _norm(sliced_for_model)

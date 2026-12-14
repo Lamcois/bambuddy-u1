@@ -422,6 +422,10 @@ export interface Printer {
   // PRINTERS_UPDATE — Admin / Operator JWTs or auth-disabled mode. Viewers and
   // API keys receive a Printer without this field.
   access_code?: string;
+  connection_type?: 'bambu' | 'moonraker';
+  moonraker_port?: number;
+  helix_url?: string | null;
+  has_moonraker_api_key?: boolean;
   model: string | null;
   location: string | null;  // Group/location name
   nozzle_count: number;  // 1 or 2, auto-detected from MQTT
@@ -602,6 +606,43 @@ export interface ExtruderSlot {
 // Which FTS inlet an AMS is plumbed into: 'A' | 'B'.
 export type FtsInlet = 'A' | 'B';
 
+export interface MoonrakerToolhead {
+  index: number;
+  label: string;
+  active: boolean;
+  temp: number;
+  target: number;
+  pa: number | null;
+  material: string;
+  vendor: string;
+  color: string;
+}
+
+export interface MoonrakerTelemetry {
+  active_extruder: number;
+  toolheads: MoonrakerToolhead[];
+  cavity_temp: number | null;
+  driver_x_temp: number | null;
+  driver_y_temp: number | null;
+  speed_percent: number;
+  flow_percent?: number;
+  fan_percent: number;
+  fans?: {
+    part: number;
+    cavity: number;
+    exhaust: number;
+    circulation: number;
+  };
+  led_on: boolean;
+  position: [number, number, number];
+  exclude_object?: {
+    objects: string[];
+    excluded_objects: string[];
+    current_object: string | null;
+  };
+  screen_url: string;
+}
+
 export interface PrinterStatus {
   id: number;
   name: string;
@@ -659,6 +700,8 @@ export interface PrinterStatus {
   chamber_light: boolean;
   // Active extruder for dual nozzle (0=right, 1=left)
   active_extruder: number;
+  // Moonraker / Snapmaker U1 extended telemetry
+  moonraker?: MoonrakerTelemetry | null;
   // AMS mapping - which AMS is connected to which nozzle
   // Format: [ams_id_for_nozzle0, ams_id_for_nozzle1, ...] where -1 means no AMS
   ams_mapping: number[];
@@ -727,9 +770,13 @@ export interface PrinterStatus {
 
 export interface PrinterCreate {
   name: string;
-  serial_number: string;
+  serial_number?: string;
   ip_address: string;
-  access_code: string;
+  access_code?: string;
+  connection_type?: 'bambu' | 'moonraker';
+  moonraker_port?: number;
+  moonraker_api_key?: string;
+  helix_url?: string | null;
   model?: string;
   location?: string;
   auto_archive?: boolean;
@@ -4987,6 +5034,13 @@ export const api = {
     request<{ success: boolean; message: string }>(`/printers/${printerId}/chamber-light?on=${on}`, {
       method: 'POST',
     }),
+  sendMoonrakerCommand: (printerId: number, payload: Record<string, unknown>) =>
+    request<{ success: boolean; action: string }>(`/printers/${printerId}/moonraker/command`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getMoonrakerMacros: (printerId: number) =>
+    request<{ macros: string[] }>(`/printers/${printerId}/moonraker/macros`),
 
   // AMS Drying Control
   startDrying: (printerId: number, amsId: number, temp: number, duration: number, filament: string = '', rotateTray: boolean = false) =>

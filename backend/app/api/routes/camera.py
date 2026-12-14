@@ -95,6 +95,9 @@ _active_streams: dict[str, asyncio.subprocess.Process] = {}
 # Track active chamber image connections for cleanup
 _active_chamber_streams: dict[str, tuple] = {}
 
+# Track active Moonraker MJPEG streams for status/cleanup
+_active_moonraker_streams: dict[str, asyncio.Event] = {}
+
 # Store last frame for each printer (for photo capture from active stream)
 _last_frames: dict[int, bytes] = {}
 
@@ -149,8 +152,10 @@ def is_stream_active(printer_id: int) -> bool:
     returns None (the stream may be running but the first frame hasn't landed
     in the buffer yet, or the upstream is mid-reconnect).
     """
-    return any(k.startswith(f"{printer_id}-") for k in _active_streams) or any(
-        k.startswith(f"{printer_id}-") for k in _active_chamber_streams
+    return (
+        any(k.startswith(f"{printer_id}-") for k in _active_streams)
+        or any(k.startswith(f"{printer_id}-") for k in _active_chamber_streams)
+        or any(k.startswith(f"{printer_id}-") for k in _active_moonraker_streams)
     )
 
 
@@ -981,6 +986,103 @@ async def camera_stream(
     async with database.async_session() as db:
         printer = await get_printer_or_404(printer_id, db)
 
+    if getattr(printer, "connection_type", "bambu") == "moonraker":
+        import time as _time
+        import uuid as _uuid
+        from backend.app.services.printer_manager import printer_manager
+
+        async def moonraker_mjpeg_generator():
+            mr_client = printer_manager.get_moonraker_client(printer_id)
+            temp_client = None
+            if mr_client is None:
+                from backend.app.core.encryption import mfa_decrypt
+                from backend.app.services.moonraker_client import MoonrakerClient
+
+                raw_key = ""
+                if getattr(printer, "moonraker_api_key", None):
+                    try:
+                        raw_key = mfa_decrypt(printer.moonraker_api_key)
+                    except Exception:
+                        raw_key = ""
+                temp_client = MoonrakerClient(
+                    ip_address=printer.ip_address,
+                    port=getattr(printer, "moonraker_port", None) or 7125,
+                    api_key=raw_key,
+                )
+                mr_client = temp_client
+
+            stream_id = f"{printer_id}-moonraker-{_uuid.uuid4().hex[:8]}"
+            disconnect_event = asyncio.Event()
+            _active_moonraker_streams[stream_id] = disconnect_event
+            _disconnect_events[stream_id] = disconnect_event
+            _stream_start_times[printer_id] = _time.time()
+
+            def _format_mjpeg_part(frame: bytes) -> bytes:
+                now = _time.time()
+                _last_frames[printer_id] = frame
+                _last_frame_times[printer_id] = now
+                _stream_last_frame_times[stream_id] = now
+                return (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
+                    + frame
+                    + b"\r\n"
+                )
+
+            try:
+                while not disconnect_event.is_set() and not await request.is_disconnected():
+                    try:
+                        async for frame in mr_client.iter_mjpeg_frames(stop_event=disconnect_event):
+                            if disconnect_event.is_set() or await request.is_disconnected():
+                                disconnect_event.set()
+                                break
+                            yield _format_mjpeg_part(frame)
+                    except asyncio.CancelledError:
+                        break
+                    except Exception as exc:
+                        if disconnect_event.is_set() or await request.is_disconnected():
+                            break
+                        logger.warning(
+                            "Moonraker MJPEG stream error for printer %s (%s); falling back to snapshot polling",
+                            printer_id,
+                            exc,
+                        )
+                        fallback_until = _time.monotonic() + 5.0
+                        while (
+                            _time.monotonic() < fallback_until
+                            and not disconnect_event.is_set()
+                            and not await request.is_disconnected()
+                        ):
+                            try:
+                                frame = await mr_client.fetch_snapshot()
+                                yield _format_mjpeg_part(frame)
+                            except asyncio.CancelledError:
+                                return
+                            except Exception:
+                                await asyncio.sleep(0.5)
+                            else:
+                                await asyncio.sleep(0.2)
+            finally:
+                disconnect_event.set()
+                _active_moonraker_streams.pop(stream_id, None)
+                _disconnect_events.pop(stream_id, None)
+                _stream_last_frame_times.pop(stream_id, None)
+                if not is_stream_active(printer_id) and printer_id not in _active_external_streams:
+                    _stream_start_times.pop(printer_id, None)
+                if temp_client is not None:
+                    await temp_client.stop()
+
+        return StreamingResponse(
+            moonraker_mjpeg_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
     # Check for external camera first
     if printer.external_camera_enabled and printer.external_camera_url:
         # NB: no `import time` / `import uuid` here, and don't reintroduce them.
@@ -1258,6 +1360,20 @@ async def stop_camera_stream(
         _disconnect_events.pop(stream_id, None)
         _stream_last_frame_times.pop(stream_id, None)
 
+    # Stop Moonraker MJPEG streams
+    to_remove_moonraker = []
+    for stream_id, event in list(_active_moonraker_streams.items()):
+        if stream_id.startswith(f"{printer_id}-"):
+            to_remove_moonraker.append(stream_id)
+            event.set()
+            stopped += 1
+            logger.info("Signaled Moonraker camera stream %s to stop", stream_id)
+
+    for stream_id in to_remove_moonraker:
+        _active_moonraker_streams.pop(stream_id, None)
+        _disconnect_events.pop(stream_id, None)
+        _stream_last_frame_times.pop(stream_id, None)
+
     logger.info("Stopped %s camera stream(s) for printer %s", stopped, printer_id)
     return {"stopped": stopped}
 
@@ -1285,6 +1401,43 @@ async def camera_snapshot(
     # below reads only already-loaded scalar columns (expire_on_commit=False).
     async with database.async_session() as db:
         printer = await get_printer_or_404(printer_id, db)
+
+    if getattr(printer, "connection_type", "bambu") == "moonraker":
+        from backend.app.services.printer_manager import printer_manager
+
+        mr_client = printer_manager.get_moonraker_client(printer_id)
+        temp_client = None
+        if mr_client is None:
+            from backend.app.core.encryption import mfa_decrypt
+            from backend.app.services.moonraker_client import MoonrakerClient
+
+            raw_key = ""
+            if getattr(printer, "moonraker_api_key", None):
+                try:
+                    raw_key = mfa_decrypt(printer.moonraker_api_key)
+                except Exception:
+                    raw_key = ""
+            temp_client = MoonrakerClient(
+                ip_address=printer.ip_address,
+                port=getattr(printer, "moonraker_port", None) or 7125,
+                api_key=raw_key,
+            )
+            mr_client = temp_client
+        try:
+            frame_data = await mr_client.fetch_snapshot()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Failed to capture Moonraker snapshot: {exc}") from exc
+        finally:
+            if temp_client is not None:
+                await temp_client.stop()
+        return Response(
+            content=frame_data,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Content-Disposition": f'inline; filename="snapshot_{printer_id}.jpg"',
+            },
+        )
 
     # Check for external camera first
     if printer.external_camera_enabled and printer.external_camera_url:
@@ -1452,6 +1605,13 @@ async def camera_status(
     if not has_active_stream:
         for stream_id in _active_chamber_streams:
             if stream_id.startswith(f"{printer_id}-"):
+                has_active_stream = True
+                break
+
+    # Check Moonraker MJPEG streams
+    if not has_active_stream:
+        for stream_id, event in _active_moonraker_streams.items():
+            if stream_id.startswith(f"{printer_id}-") and not event.is_set():
                 has_active_stream = True
                 break
 
@@ -2041,6 +2201,14 @@ async def cleanup_orphaned_streams():
     dead_chamber = [sid for sid, (_reader, writer) in _active_chamber_streams.items() if writer.is_closing()]
     for sid in dead_chamber:
         _active_chamber_streams.pop(sid, None)
+        cleaned += 1
+
+    # 5. Clean stale Moonraker stream entries
+    dead_moonraker = [sid for sid, ev in list(_active_moonraker_streams.items()) if ev.is_set()]
+    for sid in dead_moonraker:
+        _active_moonraker_streams.pop(sid, None)
+        _disconnect_events.pop(sid, None)
+        _stream_last_frame_times.pop(sid, None)
         cleaned += 1
 
     if cleaned:

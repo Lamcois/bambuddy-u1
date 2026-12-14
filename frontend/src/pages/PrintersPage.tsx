@@ -152,6 +152,7 @@ import {
   ScanEye,
   LineChart as LineChartIcon,
   LayoutGrid,
+  Monitor,
   MonitorPlay,
   ExternalLink,
   PictureInPicture2,
@@ -168,6 +169,9 @@ import type { Printer, PrinterCreate, PrinterStatus, AMSUnit, DiscoveredPrinter,
 import { Card, CardContent } from '../components/Card';
 import { Button } from '../components/Button';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { MoonrakerScreenViewer } from '../components/MoonrakerScreenViewer';
+import { MoonrakerControlModal } from '../components/MoonrakerControlModal';
+import { FloatingPanel } from '../components/FloatingPanel';
 import { BulkPrinterToolbar, type PrinterState } from '../components/BulkPrinterToolbar';
 import { FileManagerModal } from '../components/FileManagerModal';
 import { EmbeddedCameraViewer } from '../components/EmbeddedCameraViewer';
@@ -2110,6 +2114,9 @@ function PrinterCard({
   aiLastError?: string | null;
 }) {
   const { t } = useTranslation();
+  const isMoonraker = printer.connection_type === 'moonraker';
+  const [showScreen, setShowScreen] = useState<boolean>(false);
+  const [showControlModal, setShowControlModal] = useState<boolean>(false);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { showToast } = useToast();
@@ -4603,6 +4610,81 @@ function PrinterCard({
 
               return (
                 <>
+                  {isMoonraker ? (
+                    <>
+                      <div className="mt-2 grid grid-cols-5 gap-1.5">
+                        {(status.moonraker?.toolheads || [0, 1, 2, 3].map((i) => ({
+                          index: i,
+                          label: `T${i + 1}`,
+                          active: (status.active_extruder ?? 0) === i,
+                          temp: i === (status.active_extruder ?? 0) ? (status.temperatures?.nozzle || 0) : 0,
+                          target: i === (status.active_extruder ?? 0) ? (status.temperatures?.nozzle_target || 0) : 0,
+                          pa: null,
+                          material: '',
+                          vendor: '',
+                          color: '#6b7280',
+                        }))).map((th) => {
+                          const heating = th.target > 0;
+                          const tip = [th.label, th.material, th.vendor, th.pa != null ? `PA ${th.pa}` : null]
+                            .filter(Boolean)
+                            .join(' • ');
+                          return (
+                            <div
+                              key={th.index}
+                              title={tip}
+                              className={`relative overflow-hidden text-center px-1.5 py-1.5 bg-bambu-dark rounded-lg flex flex-col justify-center items-center border ${
+                                th.active ? 'border-sky-400/80' : 'border-transparent'
+                              }`}
+                            >
+                              <span
+                                className="absolute inset-y-0 left-0 w-1"
+                                style={{ backgroundColor: th.color || '#6b7280' }}
+                              />
+                              <p className={`text-[length:var(--pc-t9,9px)] ${th.active ? 'text-sky-400 font-semibold' : 'text-bambu-gray'}`}>
+                                {th.label}
+                              </p>
+                              <p className="text-[length:var(--pc-t11,11px)] text-white leading-tight">
+                                {Math.round(th.temp)}°
+                                {heating && (
+                                  <span className="text-[length:var(--pc-t9,9px)] text-bambu-gray">/{Math.round(th.target)}</span>
+                                )}
+                              </p>
+                            </div>
+                          );
+                        })}
+                        <div className="relative text-center px-1.5 py-1.5 bg-bambu-dark rounded-lg flex flex-col justify-center items-center">
+                          <HeaterThermometer className="w-[var(--pc-i35,0.875rem)] h-[var(--pc-i35,0.875rem)] mb-0.5" color="text-blue-400" isHeating={bedHeating} />
+                          <p className="text-[length:var(--pc-t9,9px)] text-bambu-gray">{t('printers.temperatures.bed')}</p>
+                          <p className="text-[length:var(--pc-t11,11px)] text-white leading-tight">
+                            {Math.round(status.temperatures?.bed || 0)}°
+                            {(status.temperatures?.bed_target || 0) > 0 && (
+                              <span className="text-[length:var(--pc-t9,9px)] text-bambu-gray">/{Math.round(status.temperatures?.bed_target || 0)}</span>
+                            )}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+                        <div className="px-2 py-1 bg-bambu-dark rounded-lg flex items-center justify-center gap-1.5">
+                          <span className="text-[11px] text-bambu-gray">Cavity</span>
+                          <span className="text-sm font-semibold text-white">
+                            {status.moonraker?.cavity_temp != null ? `${Math.round(status.moonraker.cavity_temp)}°` : '—'}
+                          </span>
+                        </div>
+                        <div className="px-2 py-1 bg-bambu-dark rounded-lg flex items-center justify-center gap-1.5">
+                          <span className="text-[11px] text-bambu-gray">Driver X</span>
+                          <span className="text-sm font-semibold text-white">
+                            {status.moonraker?.driver_x_temp != null ? `${Math.round(status.moonraker.driver_x_temp)}°` : '—'}
+                          </span>
+                        </div>
+                        <div className="px-2 py-1 bg-bambu-dark rounded-lg flex items-center justify-center gap-1.5">
+                          <span className="text-[11px] text-bambu-gray">Driver Y</span>
+                          <span className="text-sm font-semibold text-white">
+                            {status.moonraker?.driver_y_temp != null ? `${Math.round(status.moonraker.driver_y_temp)}°` : '—'}
+                          </span>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
                   <div className="mt-2 flex items-stretch gap-1.5 flex-wrap">
                     {/* Nozzle temp - combined for dual nozzle */}
                     <div
@@ -4819,6 +4901,7 @@ function PrinterCard({
                       <NozzleRackCard slots={status.nozzle_rack} filamentInfo={filamentInfo} />
                     )}
                   </div>
+                  )}
                   <div className="mt-2 flex items-center gap-1.5">
                     {fanItems.map(({ key, label, value, Icon, activeClass }) => {
                       const active = value > 0;
@@ -4856,6 +4939,33 @@ function PrinterCard({
             })()}
 
             {viewMode === 'expanded' && showClearPlateButton && expandedClearPlateButton}
+
+            {/* Optional Remote Screen via backend proxy (default OFF to keep U1 card height matching A1) */}
+            {viewMode === 'expanded' && isMoonraker && (
+              <div className="mt-2">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowScreen((v) => !v)}
+                    className={`px-2.5 py-1 rounded-md border text-[11px] transition-colors ${
+                      showScreen
+                        ? 'bg-bambu-green/20 border-bambu-green/50 text-bambu-green'
+                        : 'bg-bambu-dark hover:bg-bambu-dark-tertiary border-bambu-dark-tertiary text-bambu-gray hover:text-white'
+                    }`}
+                  >
+                    {showScreen ? 'Ẩn màn hình' : 'Màn hình'}
+                  </button>
+                  <a
+                    href={printer.helix_url || '/external/1'}
+                    target={printer.helix_url ? '_blank' : undefined}
+                    rel={printer.helix_url ? 'noopener noreferrer' : undefined}
+                    className="text-[11px] text-bambu-green hover:underline"
+                  >
+                    Mở Helix
+                  </a>
+                </div>
+              </div>
+            )}
 
             {/* Controls */}
             {viewMode === 'expanded' && (() => {
@@ -5258,7 +5368,7 @@ function PrinterCard({
             })()}
 
             {/* AMS Units - 2-Column Grid Layout */}
-            {(amsData?.length > 0 || status.vt_tray.length > 0) && viewMode === 'expanded' && (() => {
+            {!isMoonraker && (amsData?.length > 0 || status.vt_tray.length > 0) && viewMode === 'expanded' && (() => {
               // Separate regular AMS (4-tray) from HT AMS (1-tray)
               const regularAms = amsData.filter(ams => ams.tray.length > 1);
               const htAms = amsData.filter(ams => ams.tray.length === 1);
@@ -6716,6 +6826,30 @@ function PrinterCard({
                     reason to refuse -- it only means the item waits. Hiding it
                     while the drop zone accepted the same file would have left
                     the two routes into this flow disagreeing. */}
+                {isMoonraker && (
+                  <>
+                    <Button
+                      variant={showScreen ? 'primary' : 'secondary'}
+                      size="sm"
+                      onClick={() => setShowScreen((v) => !v)}
+                      disabled={!status?.connected}
+                      title="Màn hình Remote Screen U1"
+                      className={footerActionButtonClass}
+                    >
+                      <Monitor className="w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)]" />
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setShowControlModal(true)}
+                      disabled={!status?.connected}
+                      title="Điều khiển đầy đủ U1"
+                      className={footerActionButtonClass}
+                    >
+                      Điều khiển
+                    </Button>
+                  </>
+                )}
                 <Button
                   size="sm"
                   onClick={() => setShowUploadForPrint(true)}
@@ -7167,6 +7301,33 @@ function PrinterCard({
       )}
 
       {/* Stop Print Confirmation */}
+      {showScreen && status && (
+        <FloatingPanel
+          storageKey={`bambuddy-u1-screen-${printer.id}`}
+          title={`Remote Screen — ${printer.name}`}
+          defaultWidth={520}
+          defaultHeight={360}
+          minWidth={300}
+          minHeight={220}
+          defaultX={typeof window !== 'undefined' ? Math.max(40, window.innerWidth - 560) : 400}
+          defaultY={90}
+          onClose={() => setShowScreen(false)}
+        >
+          <MoonrakerScreenViewer
+            printerId={printer.id}
+            printerName={printer.name}
+            active={showScreen && !!status.connected}
+            className="w-full h-full border-0 rounded-none"
+          />
+        </FloatingPanel>
+      )}
+      {showControlModal && status && (
+        <MoonrakerControlModal
+          printer={printer}
+          status={status}
+          onClose={() => setShowControlModal(false)}
+        />
+      )}
       {showStopConfirm && (
         <ConfirmModal
           title={t('printers.confirm.stopTitle')}
@@ -7662,6 +7823,10 @@ export function AddPrinterModal({
     serial_number: '',
     ip_address: '',
     access_code: '',
+    connection_type: 'bambu',
+    moonraker_port: 80,
+    moonraker_api_key: '',
+    helix_url: '',
     model: '',
     location: '',
     auto_archive: true,
@@ -7717,11 +7882,21 @@ export function AddPrinterModal({
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (form.connection_type === 'moonraker') {
+      onAdd({
+        ...form,
+        ip_address: form.ip_address.trim(),
+        model: form.model || 'U1',
+        serial_number: undefined,
+        access_code: '',
+      });
+      return;
+    }
     setCheckingSave(true);
     try {
       const result = await api.diagnoseConnection({
         ip_address: form.ip_address.trim(),
-        serial_number: form.serial_number.trim() || undefined,
+        serial_number: (form.serial_number || '').trim() || undefined,
         access_code: form.access_code || undefined,
       });
       if (result.checks.some((c) => c.status === 'fail')) {
@@ -7863,7 +8038,8 @@ export function AddPrinterModal({
         <CardContent>
           <h2 className="text-xl font-semibold mb-4">{t('printers.addPrinter')}</h2>
 
-          {/* Discovery Section */}
+          {/* Discovery Section (Bambu only) */}
+          {form.connection_type !== 'moonraker' && (
           <div className="mb-4 pb-4 border-b border-bambu-dark-tertiary">
             {/* Subnet picker — always visible. The dropdown lists detected
                 interface subnets and a "Custom..." sentinel that reveals
@@ -7990,7 +8166,27 @@ export function AddPrinterModal({
               </p>
             )}
           </div>
+          )}
           <form onSubmit={handleAddSubmit} className="space-y-4">
+            <div>
+              <label className="block text-sm text-bambu-gray mb-1">Loại kết nối</label>
+              <select
+                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                value={form.connection_type || 'bambu'}
+                onChange={(e) => {
+                  const ct = e.target.value as 'bambu' | 'moonraker';
+                  setForm({
+                    ...form,
+                    connection_type: ct,
+                    model: ct === 'moonraker' ? (form.model || 'U1') : form.model,
+                    moonraker_port: ct === 'moonraker' ? (form.moonraker_port || 80) : form.moonraker_port,
+                  });
+                }}
+              >
+                <option value="bambu">Bambu Lab (MQTT + FTPS)</option>
+                <option value="moonraker">Moonraker / Klipper (Snapmaker U1)</option>
+              </select>
+            </div>
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.name')}</label>
               <input
@@ -8014,28 +8210,66 @@ export function AddPrinterModal({
                 placeholder="192.168.1.100 or printer.local"
               />
             </div>
-            <div>
-              <label className="block text-sm text-bambu-gray mb-1">{t('printers.serialNumber')}</label>
-              <input
-                type="text"
-                required
-                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
-                value={form.serial_number}
-                onChange={(e) => setForm({ ...form, serial_number: e.target.value })}
-                placeholder="01P00A000000000"
-              />
-            </div>
-            <div>
-              <label className="block text-sm text-bambu-gray mb-1">{t('printers.accessCode')}</label>
-              <input
-                type="password"
-                required
-                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
-                value={form.access_code}
-                onChange={(e) => setForm({ ...form, access_code: e.target.value })}
-                placeholder={t('printers.modal.fromPrinterSettings')}
-              />
-            </div>
+            {form.connection_type === 'moonraker' ? (
+              <>
+                <div>
+                  <label className="block text-sm text-bambu-gray mb-1">Moonraker Port</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                    value={form.moonraker_port ?? 80}
+                    onChange={(e) => setForm({ ...form, moonraker_port: Number(e.target.value) || 80 })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm text-bambu-gray mb-1">Moonraker API Key</label>
+                  <input
+                    type="password"
+                    className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                    value={form.moonraker_api_key || ''}
+                    onChange={(e) => setForm({ ...form, moonraker_api_key: e.target.value })}
+                    placeholder="X-Api-Key"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm text-bambu-gray mb-1">Helix URL (tùy chọn)</label>
+                  <input
+                    type="text"
+                    className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                    value={form.helix_url || ''}
+                    onChange={(e) => setForm({ ...form, helix_url: e.target.value })}
+                    placeholder="http://192.168.1.x/helix/"
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <label className="block text-sm text-bambu-gray mb-1">{t('printers.serialNumber')}</label>
+                  <input
+                    type="text"
+                    required
+                    className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                    value={form.serial_number || ''}
+                    onChange={(e) => setForm({ ...form, serial_number: e.target.value })}
+                    placeholder="01P00A000000000"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm text-bambu-gray mb-1">{t('printers.accessCode')}</label>
+                  <input
+                    type="password"
+                    required
+                    className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                    value={form.access_code || ''}
+                    onChange={(e) => setForm({ ...form, access_code: e.target.value })}
+                    placeholder={t('printers.modal.fromPrinterSettings')}
+                  />
+                </div>
+              </>
+            )}
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.modal.modelOptional')}</label>
               <select
@@ -8069,6 +8303,9 @@ export function AddPrinterModal({
                 </optgroup>
                 <optgroup label="X2 Series">
                   <option value="X2D">X2D</option>
+                </optgroup>
+                <optgroup label="Moonraker / Klipper">
+                  <option value="U1">Snapmaker U1</option>
                 </optgroup>
               </select>
             </div>
@@ -8444,10 +8681,14 @@ function EditPrinterModal({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { showToast } = useToast();
+  const isMoonrakerPrinter = printer.connection_type === 'moonraker';
   const [form, setForm] = useState({
     name: printer.name,
     ip_address: printer.ip_address,
     access_code: '',
+    moonraker_port: printer.moonraker_port || 80,
+    moonraker_api_key: '',
+    helix_url: printer.helix_url || '',
     model: printer.model || '',
     location: printer.location || '',
     auto_archive: printer.auto_archive,
@@ -8491,11 +8732,22 @@ function EditPrinterModal({
     if (form.access_code) {
       data.access_code = form.access_code;
     }
+    if (isMoonrakerPrinter) {
+      data.moonraker_port = form.moonraker_port;
+      data.helix_url = form.helix_url || null;
+      if (form.moonraker_api_key) {
+        data.moonraker_api_key = form.moonraker_api_key;
+      }
+    }
     updateMutation.mutate(data);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isMoonrakerPrinter) {
+      doSave();
+      return;
+    }
     setCheckingSave(true);
     try {
       const result = await api.diagnoseConnection({
@@ -8557,16 +8809,52 @@ function EditPrinterModal({
               />
               <p className="text-xs text-bambu-gray mt-1">{t('printers.serialCannotBeChanged')}</p>
             </div>
-            <div>
-              <label className="block text-sm text-bambu-gray mb-1">{t('printers.accessCode')}</label>
-              <input
-                type="password"
-                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
-                value={form.access_code}
-                onChange={(e) => setForm({ ...form, access_code: e.target.value })}
-                placeholder={t('printers.accessCodePlaceholder')}
-              />
-            </div>
+            {isMoonrakerPrinter ? (
+              <>
+                <div>
+                  <label className="block text-sm text-bambu-gray mb-1">Moonraker Port</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                    value={form.moonraker_port}
+                    onChange={(e) => setForm({ ...form, moonraker_port: Number(e.target.value) || 80 })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm text-bambu-gray mb-1">Moonraker API Key</label>
+                  <input
+                    type="password"
+                    className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                    value={form.moonraker_api_key}
+                    onChange={(e) => setForm({ ...form, moonraker_api_key: e.target.value })}
+                    placeholder={printer.has_moonraker_api_key ? '•••••••• (để trống để giữ nguyên)' : 'X-Api-Key'}
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm text-bambu-gray mb-1">Helix URL</label>
+                  <input
+                    type="text"
+                    className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                    value={form.helix_url}
+                    onChange={(e) => setForm({ ...form, helix_url: e.target.value })}
+                    placeholder="http://192.168.1.x/helix/"
+                  />
+                </div>
+              </>
+            ) : (
+              <div>
+                <label className="block text-sm text-bambu-gray mb-1">{t('printers.accessCode')}</label>
+                <input
+                  type="password"
+                  className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                  value={form.access_code}
+                  onChange={(e) => setForm({ ...form, access_code: e.target.value })}
+                  placeholder={t('printers.accessCodePlaceholder')}
+                />
+              </div>
+            )}
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.model')}</label>
               <select
@@ -8600,6 +8888,9 @@ function EditPrinterModal({
                 </optgroup>
                 <optgroup label="X2 Series">
                   <option value="X2D">X2D</option>
+                </optgroup>
+                <optgroup label="Moonraker / Klipper">
+                  <option value="U1">Snapmaker U1</option>
                 </optgroup>
               </select>
             </div>

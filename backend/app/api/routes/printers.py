@@ -5,7 +5,7 @@ import secrets
 import zipfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -131,9 +131,12 @@ async def _caller_can_view_printer_secrets(user: User | None, db: AsyncSession) 
 
 def _serialize_printer(printer: Printer, *, include_secret: bool):
     """Build the response shape that matches the caller's authority."""
+    base = PrinterResponse.from_orm_with_roi(printer)
     if include_secret:
-        return PrinterResponseWithSecret.model_validate(printer)
-    return PrinterResponse.model_validate(printer)
+        data = base.model_dump()
+        data["access_code"] = printer.access_code
+        return PrinterResponseWithSecret(**data)
+    return base
 
 
 @router.get("/")
@@ -172,27 +175,52 @@ async def create_printer(
     if result.scalar_one_or_none():
         raise HTTPException(400, "Printer with this serial number already exists")
 
-    test_result = await printer_manager.test_connection(
-        ip_address=printer_data.ip_address,
-        serial_number=printer_data.serial_number,
-        access_code=printer_data.access_code,
-    )
-    if not test_result.get("success"):
-        # The frontend renders the user-facing message via i18n on `code`;
-        # `message` is an English fallback for non-UI clients (curl / scripts).
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "code": "printer_connection_failed",
-                "message": (
-                    "Could not connect to the printer. Verify IP address, serial number, "
-                    "and access code, and confirm LAN-only mode is enabled. "
-                    "The printer was not added."
-                ),
-            },
-        )
+    dump = printer_data.model_dump()
+    if printer_data.connection_type == "moonraker":
+        from backend.app.core.encryption import mfa_encrypt
+        from backend.app.services.moonraker_client import MoonrakerClient
 
-    printer = Printer(**printer_data.model_dump())
+        mr_test = MoonrakerClient(
+            ip_address=printer_data.ip_address,
+            port=printer_data.moonraker_port,
+            api_key=printer_data.moonraker_api_key or "",
+        )
+        try:
+            await mr_test.test_connection()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "printer_connection_failed",
+                    "message": f"Could not connect to Moonraker: {exc}",
+                },
+            ) from exc
+        finally:
+            await mr_test.stop()
+        if dump.get("moonraker_api_key"):
+            dump["moonraker_api_key"] = mfa_encrypt(dump["moonraker_api_key"])
+    else:
+        test_result = await printer_manager.test_connection(
+            ip_address=printer_data.ip_address,
+            serial_number=printer_data.serial_number,
+            access_code=printer_data.access_code,
+        )
+        if not test_result.get("success"):
+            # The frontend renders the user-facing message via i18n on `code`;
+            # `message` is an English fallback for non-UI clients (curl / scripts).
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "printer_connection_failed",
+                    "message": (
+                        "Could not connect to the printer. Verify IP address, serial number, "
+                        "and access code, and confirm LAN-only mode is enabled. "
+                        "The printer was not added."
+                    ),
+                },
+            )
+
+    printer = Printer(**dump)
     db.add(printer)
     await db.commit()
     await db.refresh(printer)
@@ -201,7 +229,7 @@ async def create_printer(
     if printer.is_active:
         await printer_manager.connect_printer(printer)
 
-    return printer
+    return _serialize_printer(printer, include_secret=False)
 
 
 @router.get("/usb-cameras")
@@ -385,6 +413,13 @@ async def update_printer(
 
     update_data = printer_data.model_dump(exclude_unset=True)
 
+    if "moonraker_api_key" in update_data:
+        raw_mr_key = update_data.pop("moonraker_api_key")
+        if raw_mr_key:
+            from backend.app.core.encryption import mfa_encrypt
+
+            update_data["moonraker_api_key"] = mfa_encrypt(raw_mr_key)
+
     # Handle nested ROI object - flatten to individual columns
     if "plate_detection_roi" in update_data:
         roi = update_data.pop("plate_detection_roi")
@@ -407,12 +442,12 @@ async def update_printer(
     await db.refresh(printer)
 
     # Reconnect if connection settings changed
-    if any(k in update_data for k in ["ip_address", "access_code", "is_active"]):
+    if any(k in update_data for k in ["ip_address", "access_code", "is_active", "moonraker_port", "moonraker_api_key", "connection_type"]):
         printer_manager.disconnect_printer(printer_id)
         if printer.is_active:
             await printer_manager.connect_printer(printer)
 
-    return printer
+    return _serialize_printer(printer, include_secret=False)
 
 
 @router.delete("/{printer_id}")
@@ -782,6 +817,7 @@ async def get_printer_status(
         speed_level=state.speed_level,
         chamber_light=state.chamber_light,
         active_extruder=state.active_extruder,
+        moonraker=(state.raw_data or {}).get("moonraker"),
         ams_mapping=ams_mapping,
         ams_extruder_map=ams_extruder_map,
         # Only meaningful alongside an installed switch; without one the map is
@@ -1006,11 +1042,26 @@ async def disconnect_printer(
 @router.post("/test")
 async def test_printer_connection(
     ip_address: str,
-    serial_number: str,
-    access_code: str,
+    serial_number: str = "",
+    access_code: str = "",
+    connection_type: str = "bambu",
+    moonraker_port: int = 7125,
+    moonraker_api_key: str | None = None,
     _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_CREATE),
 ):
     """Test connection to a printer without saving."""
+    if connection_type == "moonraker":
+        from backend.app.services.moonraker_client import MoonrakerClient
+
+        mr_test = MoonrakerClient(ip_address=ip_address, port=moonraker_port, api_key=moonraker_api_key or "")
+        try:
+            info = await mr_test.test_connection()
+            return {"success": True, "info": info}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+        finally:
+            await mr_test.stop()
+
     result = await printer_manager.test_connection(
         ip_address=ip_address,
         serial_number=serial_number,
@@ -1161,6 +1212,8 @@ async def get_printer_cover(
         printer = result.scalar_one_or_none()
     if not printer:
         raise HTTPException(404, "Printer not found")
+    if getattr(printer, "connection_type", "bambu") == "moonraker":
+        raise HTTPException(404, "Cover image not available for Moonraker printers")
 
     state = printer_manager.get_status(printer_id)
     if not state:
@@ -3577,6 +3630,14 @@ async def stop_print(
     if not printer:
         raise HTTPException(404, "Printer not found")
 
+    if getattr(printer, "connection_type", "bambu") == "moonraker":
+        mr_client = printer_manager.get_moonraker_client(printer_id)
+        if not mr_client or not mr_client.state.connected:
+            raise HTTPException(400, "Printer not connected")
+        if not await mr_client.stop_print():
+            raise HTTPException(500, "Failed to stop print")
+        return {"success": True, "message": "Print stop command sent"}
+
     client = printer_manager.get_client(printer_id)
     if not client:
         raise HTTPException(400, "Printer not connected")
@@ -3666,6 +3727,14 @@ async def pause_print(
     if not printer:
         raise HTTPException(404, "Printer not found")
 
+    if getattr(printer, "connection_type", "bambu") == "moonraker":
+        mr_client = printer_manager.get_moonraker_client(printer_id)
+        if not mr_client or not mr_client.state.connected:
+            raise HTTPException(400, "Printer not connected")
+        if not await mr_client.pause_print():
+            raise HTTPException(500, "Failed to pause print")
+        return {"success": True, "message": "Print pause command sent"}
+
     client = printer_manager.get_client(printer_id)
     if not client:
         raise HTTPException(400, "Printer not connected")
@@ -3689,6 +3758,14 @@ async def resume_print(
     if not printer:
         raise HTTPException(404, "Printer not found")
 
+    if getattr(printer, "connection_type", "bambu") == "moonraker":
+        mr_client = printer_manager.get_moonraker_client(printer_id)
+        if not mr_client or not mr_client.state.connected:
+            raise HTTPException(400, "Printer not connected")
+        if not await mr_client.resume_print():
+            raise HTTPException(500, "Failed to resume print")
+        return {"success": True, "message": "Print resume command sent"}
+
     client = printer_manager.get_client(printer_id)
     if not client:
         raise HTTPException(400, "Printer not connected")
@@ -3698,6 +3775,79 @@ async def resume_print(
         raise HTTPException(500, "Failed to resume print")
 
     return {"success": True, "message": "Print resume command sent"}
+
+
+@router.post("/{printer_id}/moonraker/upload-test")
+async def moonraker_upload_test(
+    printer_id: int,
+    library_file_id: int,
+    cleanup: bool = True,
+    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    db: AsyncSession = Depends(get_db),
+):
+    """Upload a library file to Moonraker with print=false and verify byte-for-byte SHA256."""
+    import hashlib
+    from pathlib import Path
+    from urllib.parse import quote
+    from backend.app.core.config import settings
+    from backend.app.models.library import LibraryFile
+
+    result = await db.execute(select(Printer).where(Printer.id == printer_id))
+    printer = result.scalar_one_or_none()
+    if not printer:
+        raise HTTPException(404, "Printer not found")
+    if getattr(printer, "connection_type", "bambu") != "moonraker":
+        raise HTTPException(400, "Not a Moonraker printer")
+
+    mr_client = printer_manager.get_moonraker_client(printer_id)
+    if not mr_client:
+        raise HTTPException(400, "Moonraker client not initialized")
+
+    lib_res = await db.execute(select(LibraryFile).where(LibraryFile.id == library_file_id))
+    lib_file = lib_res.scalar_one_or_none()
+    if not lib_file:
+        raise HTTPException(404, "Library file not found")
+
+    lib_path = Path(lib_file.file_path)
+    file_path = lib_path if lib_path.is_absolute() else settings.base_dir / lib_file.file_path
+    if not file_path.exists():
+        raise HTTPException(404, "Library file missing on disk")
+
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    local_sha256 = h.hexdigest()
+
+    remote_name = f"bambuddy_test_{lib_file.filename}"
+    upload_res = await mr_client.upload_gcode(file_path, remote_name, start_print=False)
+
+    # Download back from Moonraker to verify byte-for-byte SHA256
+    session = await mr_client._ensure_session()
+    encoded = quote(remote_name, safe="")
+    rh = hashlib.sha256()
+    async with session.get(f"{mr_client.base_url}/server/files/gcodes/{encoded}", headers=mr_client._headers()) as resp:
+        if resp.status != 200:
+            raise HTTPException(502, f"Failed to read back uploaded file from Moonraker (HTTP {resp.status})")
+        async for chunk in resp.content.iter_chunked(65536):
+            rh.update(chunk)
+    remote_sha256 = rh.hexdigest()
+
+    if cleanup:
+        try:
+            await mr_client.delete_gcode(remote_name)
+        except Exception as exc:
+            logger.warning("Failed to cleanup test file %s on Moonraker: %s", remote_name, exc)
+
+    return {
+        "success": True,
+        "remote_filename": remote_name,
+        "local_sha256": local_sha256,
+        "remote_sha256": remote_sha256,
+        "sha256_match": local_sha256 == remote_sha256,
+        "cleaned_up": cleanup,
+        "moonraker_response": upload_res,
+    }
 
 
 @router.post("/{printer_id}/print-speed")
@@ -3939,6 +4089,15 @@ async def set_chamber_light(
     if not printer:
         raise HTTPException(404, "Printer not found")
 
+    if getattr(printer, "connection_type", "bambu") == "moonraker":
+        mr_client = printer_manager.get_moonraker_client(printer_id)
+        if not mr_client or not mr_client.state.connected:
+            raise HTTPException(400, "Printer not connected")
+        ok, err = await mr_client.set_led(on)
+        if not ok:
+            raise HTTPException(500, err or "Failed to control chamber light")
+        return {"success": True, "message": f"Chamber light {'on' if on else 'off'}"}
+
     client = printer_manager.get_client(printer_id)
     if not client:
         raise HTTPException(400, "Printer not connected")
@@ -3948,6 +4107,167 @@ async def set_chamber_light(
         raise HTTPException(500, "Failed to control chamber light")
 
     return {"success": True, "message": f"Chamber light {'on' if on else 'off'}"}
+
+
+@router.get("/{printer_id}/screen/snapshot")
+async def get_moonraker_screen_snapshot(
+    printer_id: int,
+    request: Request,
+    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_READ),
+    db: AsyncSession = Depends(get_db),
+):
+    """Proxy U1 /screen/snapshot with X-Api-Key and ETag/If-None-Match forwarding."""
+    from fastapi import Response
+
+    result = await db.execute(select(Printer).where(Printer.id == printer_id))
+    printer = result.scalar_one_or_none()
+    if not printer:
+        raise HTTPException(404, "Printer not found")
+    if getattr(printer, "connection_type", "bambu") != "moonraker":
+        raise HTTPException(400, "Only Moonraker printers support remote screen proxy")
+
+    mr_client = printer_manager.get_moonraker_client(printer_id)
+    if not mr_client:
+        raise HTTPException(400, "Moonraker client not initialized")
+
+    if_none_match = request.headers.get("if-none-match")
+    try:
+        status_code, content, etag = await mr_client.fetch_screen_snapshot(if_none_match=if_none_match)
+    except Exception as exc:
+        raise HTTPException(503, f"Screen snapshot failed: {exc}") from exc
+
+    headers = {"Cache-Control": "no-cache"}
+    if etag:
+        headers["ETag"] = etag
+    if status_code == 304:
+        return Response(status_code=304, headers=headers)
+    return Response(content=content, media_type="image/png", headers=headers)
+
+
+@router.post("/{printer_id}/screen/touch")
+async def post_moonraker_screen_touch(
+    printer_id: int,
+    a: str = Query(..., pattern=r"^(down|move|up)$"),
+    x: int = Query(..., ge=0, le=4096),
+    y: int = Query(..., ge=0, le=4096),
+    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    db: AsyncSession = Depends(get_db),
+):
+    """Proxy touch events to U1 /screen/touch with X-Api-Key."""
+    result = await db.execute(select(Printer).where(Printer.id == printer_id))
+    printer = result.scalar_one_or_none()
+    if not printer:
+        raise HTTPException(404, "Printer not found")
+    if getattr(printer, "connection_type", "bambu") != "moonraker":
+        raise HTTPException(400, "Only Moonraker printers support remote screen touch")
+
+    mr_client = printer_manager.get_moonraker_client(printer_id)
+    if not mr_client or not mr_client.state.connected:
+        raise HTTPException(400, "Printer not connected")
+
+    status_code = await mr_client.send_screen_touch(a=a, x=x, y=y)
+    if status_code >= 400:
+        raise HTTPException(status_code, f"Screen touch failed (HTTP {status_code})")
+    return {"success": True}
+
+
+@router.get("/{printer_id}/moonraker/macros")
+async def get_moonraker_macros(
+    printer_id: int,
+    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_READ),
+    db: AsyncSession = Depends(get_db),
+):
+    """List user G-code macros on Moonraker (excluding _ and INNER_ prefixes)."""
+    result = await db.execute(select(Printer).where(Printer.id == printer_id))
+    printer = result.scalar_one_or_none()
+    if not printer:
+        raise HTTPException(404, "Printer not found")
+    if getattr(printer, "connection_type", "bambu") != "moonraker":
+        return {"macros": []}
+    mr_client = printer_manager.get_moonraker_client(printer_id)
+    if not mr_client:
+        return {"macros": []}
+    return {"macros": await mr_client.list_macros()}
+
+
+@router.post("/{printer_id}/moonraker/command")
+async def moonraker_command(
+    printer_id: int,
+    payload: dict,
+    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    db: AsyncSession = Depends(get_db),
+):
+    """Execute a Moonraker control command matching Helix G-code macros."""
+    result = await db.execute(select(Printer).where(Printer.id == printer_id))
+    printer = result.scalar_one_or_none()
+    if not printer:
+        raise HTTPException(404, "Printer not found")
+    if getattr(printer, "connection_type", "bambu") != "moonraker":
+        raise HTTPException(400, "Not a Moonraker printer")
+
+    mr_client = printer_manager.get_moonraker_client(printer_id)
+    if not mr_client or not mr_client.state.connected:
+        raise HTTPException(400, "Printer not connected")
+
+    action = str(payload.get("action") or "")
+    is_printing_or_paused = mr_client.state.state in ("RUNNING", "PAUSE")
+    if is_printing_or_paused and action in ("switch_tool", "jog", "home", "motors_off", "extrude", "feed_lane", "unload_lane"):
+        raise HTTPException(400, f"Cannot execute '{action}' while printer is {mr_client.state.state}")
+
+    ok = False
+    err: str | None = None
+    if action == "led":
+        ok, err = await mr_client.set_led(bool(payload.get("on")))
+    elif action == "speed":
+        ok, err = await mr_client.set_speed(int(payload.get("value", 100)))
+    elif action == "flow":
+        ok, err = await mr_client.set_flow(int(payload.get("value", 100)))
+    elif action == "fan":
+        ok, err = await mr_client.set_fan(int(payload.get("value", 0)))
+    elif action == "generic_fan":
+        ok, err = await mr_client.set_generic_fan(str(payload.get("fan", "")), int(payload.get("value", 0)))
+    elif action == "heater_temp":
+        ok, err = await mr_client.set_heater_temp(str(payload.get("heater", "heater_bed")), int(payload.get("value", 0)))
+    elif action == "turn_off_heaters":
+        ok, err = await mr_client.turn_off_heaters()
+    elif action == "switch_tool":
+        ok, err = await mr_client.switch_tool(int(payload.get("index", 0)))
+    elif action == "extrude":
+        ok, err = await mr_client.extrude(float(payload.get("delta", 0.0)))
+    elif action == "feed_lane":
+        ok, err = await mr_client.feed_lane(int(payload.get("index", 0)))
+    elif action == "unload_lane":
+        ok, err = await mr_client.unload_lane(int(payload.get("index", 0)))
+    elif action == "set_pa":
+        ok, err = await mr_client.set_pa(int(payload.get("index", 0)), float(payload.get("advance", 0.0)))
+    elif action == "filament_meta":
+        ok, err = await mr_client.set_filament_meta(
+            int(payload.get("index", 0)),
+            color=payload.get("color"),
+            material=payload.get("material"),
+            vendor=payload.get("vendor"),
+        )
+    elif action == "jog":
+        ok, err = await mr_client.jog(str(payload.get("axis", "X")), float(payload.get("delta", 0.0)))
+    elif action == "home":
+        ok, err = await mr_client.home(str(payload.get("axes", "")))
+    elif action == "motors_off":
+        ok, err = await mr_client.motors_off()
+    elif action == "exclude_object":
+        ok, err = await mr_client.exclude_object(str(payload.get("name", "")))
+    elif action == "emergency_stop":
+        ok, err = await mr_client.emergency_stop()
+    elif action == "macro":
+        macro_name = str(payload.get("name", "")).strip()
+        if not macro_name:
+            raise HTTPException(400, "Macro name is required")
+        ok, err = await mr_client.run_gcode(macro_name)
+    else:
+        raise HTTPException(400, f"Unsupported Moonraker action: {action}")
+
+    if not ok:
+        raise HTTPException(500, err or f"Moonraker command '{action}' failed")
+    return {"success": True, "action": action}
 
 
 @router.post("/{printer_id}/bed-jog")
@@ -4193,6 +4513,8 @@ async def get_printable_objects(
     printer = result.scalar_one_or_none()
     if not printer:
         raise HTTPException(404, "Printer not found")
+    if getattr(printer, "connection_type", "bambu") == "moonraker":
+        return {"objects": [], "skipped": [], "bbox_all": None}
 
     client = printer_manager.get_client(printer_id)
     if not client:

@@ -7,7 +7,7 @@ from backend.app.utils.printer_models import supports_nozzle_flow_type
 
 class PrinterBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
-    serial_number: str = Field(..., min_length=1, max_length=50)
+    serial_number: str = Field(default="", max_length=50)
 
     @field_validator("serial_number")
     @classmethod
@@ -21,16 +21,16 @@ class PrinterBase(BaseModel):
         the correctly-cased topic, so every status field stays unknown (#1465).
         Normalising on input makes the subscribed topic always match.
         """
-        normalized = v.strip().upper()
-        if not normalized:
-            raise ValueError("serial_number must not be blank")
-        return normalized
+        return v.strip().upper()
 
     ip_address: str = Field(
         ...,
         max_length=253,
         pattern=r"^(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)$",
     )
+    connection_type: str = Field(default="bambu", pattern=r"^(bambu|moonraker)$")
+    moonraker_port: int = Field(default=7125, ge=1, le=65535)
+    helix_url: str | None = Field(default=None, max_length=500)
     model: str | None = None
     location: str | None = None  # Group/location name
     auto_archive: bool = True
@@ -45,7 +45,24 @@ class PrinterCreate(PrinterBase):
     # access_code lives on the input shapes only — never on the default
     # PrinterResponse. Direct exposure on PRINTERS_READ would let a Viewer
     # connect to the printer's MQTT and bypass Bambuddy's RBAC.
-    access_code: str = Field(..., min_length=1, max_length=20)
+    access_code: str = Field(default="", max_length=20)
+    moonraker_api_key: str | None = Field(default=None, max_length=255)
+
+    @model_validator(mode="after")
+    def _validate_connection_fields(self) -> "PrinterCreate":
+        if self.connection_type == "moonraker":
+            if not self.serial_number:
+                sanitized = self.ip_address.replace(".", "-").replace(":", "-").upper()
+                self.serial_number = f"MOONRAKER-{sanitized}"[:50]
+            if not self.model:
+                self.model = "U1"
+            self.access_code = ""
+        else:
+            if not self.serial_number:
+                raise ValueError("serial_number must not be blank")
+            if not self.access_code:
+                raise ValueError("access_code must not be blank")
+        return self
 
 
 class PlateDetectionROI(BaseModel):
@@ -65,6 +82,10 @@ class PrinterUpdate(BaseModel):
         pattern=r"^(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)$",
     )
     access_code: str | None = None
+    connection_type: str | None = Field(default=None, pattern=r"^(bambu|moonraker)$")
+    moonraker_port: int | None = Field(default=None, ge=1, le=65535)
+    moonraker_api_key: str | None = Field(default=None, max_length=255)
+    helix_url: str | None = Field(default=None, max_length=500)
     model: str | None = None
     location: str | None = None
     is_active: bool | None = None
@@ -82,6 +103,7 @@ class PrinterUpdate(BaseModel):
 class PrinterResponse(PrinterBase):
     id: int
     is_active: bool
+    has_moonraker_api_key: bool = False
     nozzle_count: int = 1  # 1 or 2, auto-detected from MQTT
     # Whether the model is sold with both Standard and High Flow nozzles, so a
     # K-profile's flow type is a real choice rather than a meaningless field.
@@ -110,6 +132,10 @@ class PrinterResponse(PrinterBase):
             "name": printer.name,
             "serial_number": printer.serial_number,
             "ip_address": printer.ip_address,
+            "connection_type": getattr(printer, "connection_type", None) or "bambu",
+            "moonraker_port": getattr(printer, "moonraker_port", None) or 7125,
+            "helix_url": getattr(printer, "helix_url", None),
+            "has_moonraker_api_key": bool(getattr(printer, "moonraker_api_key", None)),
             "model": printer.model,
             "location": printer.location,
             "auto_archive": printer.auto_archive,
@@ -382,8 +408,10 @@ class PrinterStatus(BaseModel):
     speed_level: int = 2
     # Chamber light on/off
     chamber_light: bool = False
-    # Active extruder for dual nozzle (0=right, 1=left)
+    # Active extruder for dual nozzle (0=right, 1=left) or Moonraker 4-toolhead (0..3)
     active_extruder: int = 0
+    # Moonraker / Snapmaker U1 extended telemetry (4 toolheads, cavity/driver temps, speed/fan/led/pos)
+    moonraker: dict | None = None
     # AMS mapping for dual nozzle: which AMS is connected to which nozzle
     ams_mapping: list[int] = []
     # Per-AMS extruder map: {ams_id: extruder_id} where 0=right, 1=left

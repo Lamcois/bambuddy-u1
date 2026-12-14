@@ -386,6 +386,7 @@ class PrinterManager:
 
     def __init__(self):
         self._clients: dict[int, BambuMQTTClient] = {}
+        self._moonraker_clients: dict[int, object] = {}
         self._models: dict[int, str | None] = {}  # Cache printer models for feature detection
         self._printer_info: dict[int, PrinterInfo] = {}  # Cache printer name/serial for callbacks
         # Last AMS / external-spool reading of a printer whose client has been
@@ -741,7 +742,7 @@ class PrinterManager:
 
     async def connect_printer(self, printer: Printer) -> bool:
         """Connect to a printer."""
-        if printer.id in self._clients:
+        if printer.id in self._clients or printer.id in self._moonraker_clients:
             self.disconnect_printer(printer.id)
 
         printer_id = printer.id
@@ -749,6 +750,30 @@ class PrinterManager:
         def on_state_change(state: PrinterState):
             if self._on_status_change:
                 self._schedule_async(self._on_status_change(printer_id, state))
+
+        if getattr(printer, "connection_type", "bambu") == "moonraker":
+            from backend.app.core.encryption import mfa_decrypt
+            from backend.app.services.moonraker_client import MoonrakerClient
+
+            raw_key = ""
+            if getattr(printer, "moonraker_api_key", None):
+                try:
+                    raw_key = mfa_decrypt(printer.moonraker_api_key)
+                except Exception:
+                    raw_key = ""
+
+            mr_client = MoonrakerClient(
+                ip_address=printer.ip_address,
+                port=getattr(printer, "moonraker_port", None) or 7125,
+                api_key=raw_key,
+                on_state_change=on_state_change,
+            )
+            self._moonraker_clients[printer_id] = mr_client
+            self._models[printer_id] = printer.model
+            self._printer_info[printer_id] = PrinterInfo(printer.name, printer.serial_number)
+            await mr_client.start()
+            await asyncio.sleep(1.0)
+            return mr_client.state.connected
 
         def on_print_start(data: dict):
             if self._on_print_start:
@@ -833,6 +858,9 @@ class PrinterManager:
             self._remember_trays(printer_id)
             self._clients[printer_id].disconnect(timeout=timeout)
             del self._clients[printer_id]
+        if printer_id in self._moonraker_clients:
+            mr_client = self._moonraker_clients.pop(printer_id)
+            self._schedule_async(mr_client.stop())
         self._models.pop(printer_id, None)  # Clean up model cache
         self._printer_info.pop(printer_id, None)  # Clean up printer info cache
 
@@ -840,9 +868,13 @@ class PrinterManager:
         """Disconnect from all printers."""
         for printer_id in list(self._clients.keys()):
             self.disconnect_printer(printer_id, timeout=timeout)
+        for printer_id in list(self._moonraker_clients.keys()):
+            self.disconnect_printer(printer_id, timeout=timeout)
 
     def get_status(self, printer_id: int) -> PrinterState | None:
         """Get the current status of a printer (checks for stale connections)."""
+        if printer_id in self._moonraker_clients:
+            return self._moonraker_clients[printer_id].state
         if printer_id in self._clients:
             client = self._clients[printer_id]
             # Check staleness and update connected state if needed
@@ -891,6 +923,8 @@ class PrinterManager:
             # Check staleness and update connected state if needed
             client.check_staleness()
             result[printer_id] = client.state
+        for printer_id, mr_client in self._moonraker_clients.items():
+            result[printer_id] = mr_client.state
         return result
 
     def is_connected(self, printer_id: int) -> bool:
@@ -899,11 +933,17 @@ class PrinterManager:
             client = self._clients[printer_id]
             # Check staleness and update connected state if needed
             return client.check_staleness()
+        if printer_id in self._moonraker_clients:
+            return self._moonraker_clients[printer_id].state.connected
         return False
 
     def get_client(self, printer_id: int) -> BambuMQTTClient | None:
         """Get the MQTT client for a printer."""
         return self._clients.get(printer_id)
+
+    def get_moonraker_client(self, printer_id: int):
+        """Get the Moonraker client for a printer (None for Bambu printers)."""
+        return self._moonraker_clients.get(printer_id)
 
     def mark_printer_offline(self, printer_id: int):
         """Mark a printer as offline and trigger status callback.
@@ -1650,8 +1690,10 @@ def printer_state_to_dict(
         "exhaust_fan_present": state.exhaust_fan_present,
         # Chamber light state
         "chamber_light": state.chamber_light,
-        # Active extruder for dual-nozzle printers (0=right, 1=left)
+        # Active extruder for dual-nozzle printers (0=right, 1=left) or Moonraker (0..3)
         "active_extruder": state.active_extruder,
+        # Moonraker / Snapmaker U1 extended telemetry
+        "moonraker": raw_data.get("moonraker"),
         # Print speed mode (1=silent, 2=standard, 3=sport, 4=ludicrous)
         "speed_level": state.speed_level,
         # H2C nozzle rack (tool-changer dock positions)

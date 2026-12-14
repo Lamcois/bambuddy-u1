@@ -41,7 +41,13 @@ export function isGcodeCompatible(
   targetModel: string | null | undefined,
 ): boolean {
   if (!slicedForModel || !targetModel) return true;
-  const norm = (m: string) => m.trim().toUpperCase().replace(/[\s-]/g, '');
+  const norm = (m: string) =>
+    m
+      .trim()
+      .toUpperCase()
+      .replace(/^BAMBU\s*LAB\s+/i, '')
+      .replace(/^SNAPMAKER\s+/i, '')
+      .replace(/[\s-]/g, '');
   const a = norm(slicedForModel);
   const b = norm(targetModel);
   if (a === b) return true;

@@ -442,7 +442,26 @@ export function PrintModal({
   });
 
   // Get sliced_for_model from archive or library file
-  const slicedForModel = archiveDetails?.sliced_for_model || libraryFileDetails?.sliced_for_model || null;
+  const slicedForModel =
+    archiveDetails?.sliced_for_model ||
+    libraryFileDetails?.sliced_for_model ||
+    (libraryFileDetails?.file_metadata?.sliced_for_model as string | undefined) ||
+    (libraryFileDetails?.file_metadata?.printer_model as string | undefined) ||
+    null;
+
+  const isUnsliced3mf = Boolean(
+    isLibraryFile &&
+      libraryFileDetails?.filename?.toLowerCase().endsWith('.3mf') &&
+      libraryFileDetails?.file_metadata?.is_sliced === false
+  );
+
+  const isMoonrakerSelected = useMemo(
+    () =>
+      selectedPrinters.some(
+        (id) => printers?.find((p) => p.id === id)?.connection_type === 'moonraker'
+      ),
+    [selectedPrinters, printers]
+  );
 
   // The archive's own saved AMS-slot pick from the slicer (see the "Save AMS
   // mapping" virtual-printer setting) — undefined for library files or
@@ -741,15 +760,16 @@ export function PrintModal({
     setSelectedPlates((prev) => (prev.size === 1 && prev.has(chosen) ? prev : new Set([chosen])));
   }, [isCrossModel, libraryFileId, candidatePlates]);
 
-  // Auto-select first printer when only one available
+  // Auto-select first printer when only one available (only when model is known)
   useEffect(() => {
     // Skip auto-select for edit mode (already initialized from queueItem)
     if (mode === 'edit-queue-item') return;
+    if (!slicedForModel) return;
     const activePrinters = printers?.filter(p => p.is_active) || [];
     if (activePrinters.length === 1 && selectedPrinters.length === 0) {
       setSelectedPrinters([activePrinters[0].id]);
     }
-  }, [mode, printers, selectedPrinters.length]);
+  }, [mode, printers, selectedPrinters.length, slicedForModel]);
 
   // Clear manual mappings and per-printer configs when printer or plate changes.
   // The per-plate mappings go with them: a manual override holds a global tray id,
@@ -1768,6 +1788,7 @@ export function PrintModal({
                 targetLocation={targetLocation}
                 onTargetLocationChange={setTargetLocation}
                 slicedForModel={slicedForModel}
+                excludeMoonraker={isUnsliced3mf}
               />
             )}
 
@@ -1855,7 +1876,7 @@ export function PrintModal({
             )}
 
             {/* Filament mapping - only show when single printer selected */}
-            {showFilamentMapping && !archiveDataMissing && selectedPrinters.length === 1 && (
+            {showFilamentMapping && !isMoonrakerSelected && !archiveDataMissing && selectedPrinters.length === 1 && (
               <FilamentMapping
                 printerId={effectivePrinterId!}
                 filamentReqs={mappingFilamentReqs}
@@ -1976,7 +1997,11 @@ export function PrintModal({
               canControlPrinter={hasPermission('printers:control')}
               showStagger={!isEditing && assignmentMode === 'printer' && selectedPrinters.length > 1}
               printerCount={selectedPrinters.length}
-              hasGcodeSnippets={!!settings?.gcode_snippets}
+              hasGcodeSnippets={
+                !!settings?.gcode_snippets &&
+                !isMoonrakerSelected &&
+                !(isLibraryFile && libraryFileDetails?.filename?.toLowerCase().endsWith('.gcode'))
+              }
             />
 
             {/* Outcome prompt (#1898) sits outside the collapsed Print Options

@@ -555,7 +555,8 @@ export function EmbeddedCameraViewer({ printerId, printerName, viewerIndex = 0, 
     }
   }, [isDragging, isResizing, dragOffset]);
 
-  const streamUrl = withStreamToken(`/api/v1/printers/${printerId}/camera/stream?fps=15&t=${imageKey}`);
+  const streamFps = 15;
+  const streamUrl = withStreamToken(`/api/v1/printers/${printerId}/camera/stream?fps=${streamFps}&t=${imageKey}`);
 
   return (
     <div

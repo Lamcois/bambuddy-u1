@@ -904,12 +904,29 @@ async def add_to_queue(
         if archive:
             sliced_for = archive.sliced_for_model
         elif library_file and library_file.file_metadata:
-            sliced_for = library_file.file_metadata.get("sliced_for_model")
+            sliced_for = library_file.file_metadata.get("sliced_for_model") or library_file.file_metadata.get("printer_model")
         if not is_gcode_compatible(sliced_for, target_model_norm):
             raise HTTPException(
                 400,
                 f"File was sliced for {sliced_for} and cannot be dispatched to {target_model_norm} printers",
             )
+
+    if data.printer_id is not None:
+        printer_row = (await db.execute(select(Printer).where(Printer.id == data.printer_id))).scalar_one_or_none()
+        if printer_row:
+            meta = (library_file.file_metadata or {}) if library_file else {}
+            sliced_for = archive.sliced_for_model if archive else (meta.get("sliced_for_model") or meta.get("printer_model"))
+            if sliced_for and printer_row.model and not is_gcode_compatible(sliced_for, printer_row.model):
+                raise HTTPException(
+                    400,
+                    f"File was sliced for {sliced_for} and cannot be dispatched to {printer_row.model}",
+                )
+            if getattr(printer_row, "connection_type", "bambu") == "moonraker":
+                if library_file and library_file.filename.lower().endswith(".3mf") and not meta.get("is_sliced", False):
+                    raise HTTPException(
+                        400,
+                        "Unsliced .3mf files cannot be sent to a Moonraker/Snapmaker U1 printer",
+                    )
 
     # Extract filament types for model-based assignment (used by scheduler for validation)
     required_filament_types = None

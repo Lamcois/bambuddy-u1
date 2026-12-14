@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Snapmaker U1 Edition (`Lamcois/bambuddy-u1`)**: Bản fork từ `maziggy/bambuddy v1.2.5.7` tích hợp thêm máy in **Snapmaker U1** (Klipper/Moonraker 4 đầu in, Camera MJPEG, Remote Screen nổi và bảng Điều khiển 6 tab kéo thả/co giãn). Xem hướng dẫn cài đặt & sử dụng chi tiết tại **[README_U1.md](README_U1.md)**.
+
 <p align="center">
   <img src="static/img/bambuddy_logo_dark.png" alt="Bambuddy Logo" width="300">
 </p>

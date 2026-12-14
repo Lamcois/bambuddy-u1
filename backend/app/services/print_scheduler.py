@@ -7421,6 +7421,37 @@ class PrintScheduler:
             file_path = lib_path if lib_path.is_absolute() else settings.base_dir / library_file.file_path
             filename = library_file.filename
 
+            # Moonraker / Snapmaker U1 early branch (Stage 2):
+            # Runs BEFORE archive creation, preheat, nozzle guard, G-code injection (#422), and FTPS.
+            if getattr(printer, "connection_type", "bambu") == "moonraker":
+                mr_client = printer_manager.get_moonraker_client(printer.id)
+                if not mr_client or not mr_client.state.connected:
+                    item.status = "failed"
+                    item.error_message = "Moonraker printer is offline"
+                    item.completed_at = datetime.now(timezone.utc)
+                    await db.commit()
+                    return
+                if not file_path.exists():
+                    item.status = "failed"
+                    item.error_message = f"File not found on disk: {filename}"
+                    item.completed_at = datetime.now(timezone.utc)
+                    await db.commit()
+                    return
+                try:
+                    await mr_client.upload_gcode(file_path, filename, start_print=True)
+                    item.status = "completed"
+                    item.started_at = datetime.now(timezone.utc)
+                    item.completed_at = datetime.now(timezone.utc)
+                    await db.commit()
+                    logger.info("Queue item %s: started raw upload to Moonraker printer %s (%s)", item.id, printer.id, filename)
+                except Exception as exc:
+                    item.status = "failed"
+                    item.error_message = f"Moonraker upload failed: {exc}"
+                    item.completed_at = datetime.now(timezone.utc)
+                    await db.commit()
+                    logger.error("Queue item %s: Moonraker upload failed: %s", item.id, exc)
+                return
+
             # Create archive from library file so usage tracking has access to the 3MF
             queue_item_id = item.id
             # Held separately: a cleanup dispatch clears item.library_file_id

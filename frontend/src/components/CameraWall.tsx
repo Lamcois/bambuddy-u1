@@ -148,6 +148,10 @@ export function CameraWall({
         map.set(p.id, 'paused');
         continue;
       }
+      if (p.connection_type === 'moonraker') {
+        map.set(p.id, 'snapshot');
+        continue;
+      }
       if (liveBudget > 0) {
         map.set(p.id, 'live');
         liveBudget -= 1;

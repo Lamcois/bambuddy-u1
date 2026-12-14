@@ -3286,18 +3286,33 @@ async def _capture_snapshot_for_notification(printer_id: int, printer, logger) -
                 return _apply_camera_rotation(frame_data, printer, logger)
 
         # Try buffered frame from active stream
-        from backend.app.api.routes.camera import _active_chamber_streams, _active_streams, get_buffered_frame
+        from backend.app.api.routes.camera import (
+            _active_chamber_streams,
+            _active_moonraker_streams,
+            _active_streams,
+            get_buffered_frame,
+        )
 
         active_for_printer = [k for k in _active_streams if k.startswith(f"{printer_id}-")]
         active_chamber = [k for k in _active_chamber_streams if k.startswith(f"{printer_id}-")]
+        active_moonraker = [k for k in _active_moonraker_streams if k.startswith(f"{printer_id}-")]
         buffered_frame = get_buffered_frame(printer_id)
 
-        if (active_for_printer or active_chamber) and buffered_frame:
+        if (active_for_printer or active_chamber or active_moonraker) and buffered_frame:
             logger.info("[SNAPSHOT] Using buffered frame for printer %s: %s bytes", printer_id, len(buffered_frame))
             if len(buffered_frame) <= 2_500_000:
                 return _apply_camera_rotation(buffered_frame, printer, logger)
 
         # Fresh capture from printer camera
+        if getattr(printer, "connection_type", "bambu") == "moonraker":
+            mr_client = printer_manager.get_moonraker_client(printer_id)
+            if mr_client is not None:
+                logger.info("[SNAPSHOT] Capturing Moonraker frame for printer %s", printer_id)
+                frame_data = await mr_client.fetch_snapshot()
+                if frame_data and len(frame_data) <= 2_500_000:
+                    return _apply_camera_rotation(frame_data, printer, logger)
+            return None
+
         logger.info("[SNAPSHOT] Capturing fresh frame for printer %s", printer_id)
         from backend.app.services.camera import capture_camera_frame_bytes
 
@@ -6780,6 +6795,15 @@ async def on_finish_photo_moment(printer_id: int, data: dict):
                     "[FINISH-PHOTO-MOMENT] used buffered RTSP frame (%d bytes)",
                     len(frame_bytes),
                 )
+            elif getattr(printer, "connection_type", "bambu") == "moonraker":
+                mr_client = printer_manager.get_moonraker_client(printer_id)
+                if mr_client is not None:
+                    frame_bytes = await mr_client.fetch_snapshot()
+                    if frame_bytes:
+                        logger.info(
+                            "[FINISH-PHOTO-MOMENT] captured Moonraker frame (%d bytes)",
+                            len(frame_bytes),
+                        )
             else:
                 from backend.app.services.camera import capture_camera_frame_bytes
 
@@ -9137,9 +9161,12 @@ async def track_printer_runtime():
 
             # Fetch printer IDs in a short-lived read-only session
             async with async_session() as db:
+                from sqlalchemy import or_
+
                 result = await db.execute(
                     select(Printer.id, Printer.name, Printer.runtime_seconds, Printer.last_runtime_update).where(
-                        Printer.is_active.is_(True)
+                        Printer.is_active.is_(True),
+                        or_(Printer.connection_type == "bambu", Printer.connection_type.is_(None)),
                     )
                 )
                 printer_rows = result.all()
@@ -9598,6 +9625,14 @@ async def lifespan(app: FastAPI):
     warn_if_running_on_uvloop()
 
     await init_db()
+
+    try:
+        from backend.app.services.gcode_parser import backfill_library_printer_models
+
+        async with async_session() as backfill_db:
+            await backfill_library_printer_models(backfill_db)
+    except Exception as exc:
+        logging.warning("Failed to backfill library printer models: %s", exc)
 
     # Browser download tokens expire after five minutes. Remove abandoned
     # prepared ZIPs at startup as well as before each new preparation so a

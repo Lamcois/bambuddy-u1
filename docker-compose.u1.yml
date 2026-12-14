@@ -1,0 +1,16 @@
+services:
+  bambuddy:
+    image: bambuddy-u1:1.2.5.7-u1
+    container_name: bambuddy
+    cap_add:
+      - NET_BIND_SERVICE
+    network_mode: host
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+      - PUID=1000
+      - PGID=1000
+      - PORT=8010
+    restart: unless-stopped

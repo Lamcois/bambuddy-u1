@@ -49,6 +49,8 @@ interface PrinterSelectorWithMappingProps extends PrinterSelectorProps {
   onTargetLocationChange?: (location: string | null) => void;
   /** Suggested model from sliced file (for pre-selection) */
   slicedForModel?: string | null;
+  /** Hide Moonraker printers when file is an unsliced 3MF */
+  excludeMoonraker?: boolean;
 }
 
 /** States where the printer is available to accept a new print */
@@ -232,6 +234,7 @@ export function PrinterSelector({
   targetLocation,
   onTargetLocationChange,
   slicedForModel,
+  excludeMoonraker = false,
 }: PrinterSelectorWithMappingProps) {
   // State for showing all printers vs only matching model
   const [showAllPrinters, setShowAllPrinters] = useState(false);
@@ -284,14 +287,17 @@ export function PrinterSelector({
 
   // Filter by sliced model (only in printer mode, when slicedForModel is set)
   const displayPrinters = useMemo(() => {
+    const eligible = excludeMoonraker
+      ? activePrinters.filter((p) => p.connection_type !== 'moonraker')
+      : activePrinters;
     if (assignmentMode !== 'printer' || !slicedForModel || showAllPrinters) {
-      return activePrinters;
+      return eligible;
     }
     // Filter to only show printers matching the sliced model
-    const matching = activePrinters.filter((p) => p.model === slicedForModel);
-    // If no matching printers, show all
-    return matching.length > 0 ? matching : activePrinters;
-  }, [activePrinters, assignmentMode, slicedForModel, showAllPrinters]);
+    const matching = eligible.filter((p) => isGcodeCompatible(slicedForModel, p.model));
+    // If no matching printers, show eligible
+    return matching.length > 0 ? matching : eligible;
+  }, [activePrinters, assignmentMode, slicedForModel, showAllPrinters, excludeMoonraker]);
 
   // Check if there are hidden printers due to model filtering
   const hiddenPrinterCount = activePrinters.length - displayPrinters.length;
@@ -341,6 +347,13 @@ export function PrinterSelector({
       </div>
     );
   }
+
+  const unknownModelWarning = !slicedForModel && assignmentMode === 'printer' && (
+    <div className="mb-3 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+      <span>Không rõ máy (file thiếu metadata model) — vui lòng tự chọn đúng máy in.</span>
+    </div>
+  );
 
   const handlePrinterClick = (printerId: number) => {
     if (disableBusy && isPrinterBusy(printerId)) return;
@@ -528,6 +541,7 @@ export function PrinterSelector({
         </div>
       )}
 
+      {unknownModelWarning}
       {/* Multi-select header (only in printer mode) */}
       {assignmentMode === 'printer' && allowMultiple && displayPrinters.length > 1 && (
         <div className="flex items-center justify-between text-xs text-bambu-gray mb-2">

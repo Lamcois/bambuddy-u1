@@ -266,15 +266,17 @@ def validate_print_file_upload(filename: str, content: bytes) -> None:
     is_raw_gcode_upload = lower_filename.endswith(".gcode") and not lower_filename.endswith(".gcode.3mf")
 
     if is_raw_gcode_upload:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Raw .gcode files can't be printed on Bambu printers in network mode — "
-                "they need a .gcode.3mf zip container (gcode plus metadata). Re-export from "
-                "your slicer and make sure the file ends in '.gcode.3mf', not just '.gcode'. "
-                "If your OS hides extensions, double-check the file with the extension visible."
-            ),
-        )
+        from backend.app.services.gcode_parser import is_valid_klipper_gcode
+
+        if not is_valid_klipper_gcode(content):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Raw .gcode files can't be printed on Bambu printers in network mode — "
+                    "they need a .gcode.3mf zip container (gcode plus metadata), or valid Klipper/Snapmaker U1 "
+                    "metadata (; printer_model = ... and ; gcode_flavor = klipper)."
+                ),
+            )
 
     if is_3mf_upload and not content.startswith(b"PK\x03\x04"):
         raise HTTPException(
@@ -2405,13 +2407,29 @@ async def upload_file(
                     return obj
 
                 metadata = clean_metadata(raw_metadata)
+                from backend.app.services.gcode_parser import extract_3mf_model_and_sliced
+
+                raw_pm, norm_pm, is_sliced = extract_3mf_model_and_sliced(file_path)
+                if raw_pm and not metadata.get("printer_model"):
+                    metadata["printer_model"] = raw_pm
+                if norm_pm and not metadata.get("sliced_for_model"):
+                    metadata["sliced_for_model"] = norm_pm
+                metadata["is_sliced"] = is_sliced
             except Exception as e:
                 logger.warning("Failed to parse 3MF: %s", e)
 
         elif ext == ".gcode":
+            try:
+                from backend.app.services.gcode_parser import parse_gcode_metadata
+
+                metadata = parse_gcode_metadata(file_path)
+            except Exception as e:
+                logger.warning("Failed to parse gcode metadata: %s", e)
             # Extract embedded thumbnail from gcode
             try:
-                thumbnail_data = extract_gcode_thumbnail(file_path)
+                from backend.app.services.gcode_parser import extract_gcode_thumbnail as extract_klipper_thumbnail
+
+                thumbnail_data = extract_gcode_thumbnail(file_path) or extract_klipper_thumbnail(file_path)
                 if thumbnail_data:
                     thumb_filename = f"{uuid.uuid4().hex}.png"
                     thumb_path = (

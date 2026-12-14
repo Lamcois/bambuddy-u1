@@ -44,6 +44,8 @@ export function mapModelCode(ssdpModel: string | null): string {
     'H2D Pro': 'H2D Pro',
     'H2C': 'H2C',
     'H2S': 'H2S',
+    'Snapmaker U1': 'U1',
+    'U1': 'U1',
   };
   return modelMap[ssdpModel] || ssdpModel;
 }
