@@ -1151,19 +1151,32 @@ function FileCard({ file, isSelected, onSelect, onDelete, onDownload, onPrint, o
         ) : (
           <FileTypePlaceholderIcon fileType={file.file_type} className="w-12 h-12 text-bambu-gray/30" />
         )}
-        {/* File type badge */}
-        <div className={`absolute top-2 right-2 text-xs px-1.5 py-0.5 rounded font-medium ${
-          file.file_type === '3mf' ? 'bg-bambu-green/90 text-white'
-          // Sliced output — share the gcode blue so users see at a glance
-          // that the file is already sliced and ready to print (#1543).
-          : file.file_type === 'gcode' || file.file_type === 'gcode.3mf' ? 'bg-blue-500/90 text-white'
-          : file.file_type === 'stl' ? 'bg-purple-500/90 text-white'
-          : isStepType(file.file_type) ? 'bg-amber-500/90 text-white'
-          : file.file_type === 'pdf' ? 'bg-red-500/90 text-white'
-          : isSpreadsheetType(file.file_type) ? 'bg-teal-500/90 text-white'
-          : 'bg-bambu-gray/90 text-white'
-        }`}>
-          {file.file_type.toUpperCase()}
+        {/* File type & printer model badges */}
+        <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
+          <div className={`text-xs px-1.5 py-0.5 rounded font-medium ${
+            file.file_type === '3mf' ? 'bg-bambu-green/90 text-white'
+            // Sliced output — share the gcode blue so users see at a glance
+            // that the file is already sliced and ready to print (#1543).
+            : file.file_type === 'gcode' || file.file_type === 'gcode.3mf' ? 'bg-blue-500/90 text-white'
+            : file.file_type === 'stl' ? 'bg-purple-500/90 text-white'
+            : isStepType(file.file_type) ? 'bg-amber-500/90 text-white'
+            : file.file_type === 'pdf' ? 'bg-red-500/90 text-white'
+            : isSpreadsheetType(file.file_type) ? 'bg-teal-500/90 text-white'
+            : 'bg-bambu-gray/90 text-white'
+          }`}>
+            {file.file_type.toUpperCase()}
+          </div>
+          {file.sliced_for_model && (
+            <div
+              className={`text-xs px-1.5 py-0.5 rounded font-bold shadow ${
+                file.sliced_for_model.toUpperCase() === 'U1'
+                  ? 'bg-amber-500 text-black'
+                  : 'bg-emerald-500 text-white'
+              }`}
+            >
+              {file.sliced_for_model}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1534,6 +1547,17 @@ function ColumnFileRow({ file, isSelected, isFocused, showModified, thumbnailVer
           <span className={`px-1.5 py-px rounded font-medium ${fileTypeBadgeClass(file.file_type)}`}>
             {file.file_type.toUpperCase()}
           </span>
+          {file.sliced_for_model && (
+            <span
+              className={`px-1.5 py-px rounded font-bold ${
+                file.sliced_for_model.toUpperCase() === 'U1'
+                  ? 'bg-amber-500 text-black'
+                  : 'bg-emerald-500/90 text-white'
+              }`}
+            >
+              {file.sliced_for_model}
+            </span>
+          )}
           <span>{formatFileSize(file.file_size)}</span>
           {file.print_count > 0 && <span>{file.print_count}x</span>}
           {showModified && (
