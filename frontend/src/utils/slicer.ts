@@ -24,7 +24,7 @@
  * subsequent HTTP fetch fails with a 0-byte body or 404. See issue #1059.
  */
 
-export type SlicerType = 'bambu_studio' | 'orcaslicer';
+export type SlicerType = 'bambu_studio' | 'orcaslicer' | 'snapmaker_orca';
 
 type Platform = 'windows' | 'macos' | 'linux' | 'unknown';
 
@@ -72,6 +72,7 @@ export function resolveDesktopSlicer(
 export const DESKTOP_SLICEABLE_FILE_TYPES: Record<SlicerType, readonly string[]> = {
   bambu_studio: ['3mf'],
   orcaslicer: ['3mf', 'stl', 'step', 'stp'],
+  snapmaker_orca: ['3mf', 'stl', 'step', 'stp'],
 };
 
 /**
@@ -167,7 +168,9 @@ export function openInSlicer(downloadUrl: string, slicer: SlicerType = 'bambu_st
   let url: string;
 
   const encoded = encodeURIComponent(downloadUrl);
-  if (slicer === 'orcaslicer') {
+  if (slicer === 'snapmaker_orca') {
+    url = `snapmakerorca://open?file=${encoded}`;
+  } else if (slicer === 'orcaslicer') {
     url = `orcaslicer://open?file=${encoded}`;
   } else {
     const platform = detectPlatform();

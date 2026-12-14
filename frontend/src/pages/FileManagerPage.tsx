@@ -1003,7 +1003,7 @@ interface FileCardProps {
   onDownload: (id: number) => void;
   onPrint?: (file: LibraryFileListItem) => void;
   onSlice?: (file: LibraryFileListItem) => void;
-  onOpenInSlicer?: (file: LibraryFileListItem) => void;
+  onOpenInSlicer?: (file: LibraryFileListItem, slicerOverride?: SlicerType) => void;
   onRunPipeline?: (file: LibraryFileListItem) => void;
   useSlicerApi?: boolean;
   // Which slicer the desktop handoff targets. Decides whether an STL or STEP
@@ -1055,6 +1055,14 @@ function FileCard({ file, isSelected, onSelect, onDelete, onDownload, onPrint, o
       onClick: () => { if (useSlicerApi) onSlice?.(file); else onOpenInSlicer?.(file); },
       disabled: !canSlice,
       title: !canSlice ? (useSlicerApi ? t('fileManager.noPermissionSlice') : t('fileManager.noPermissionDownload')) : undefined,
+    });
+  }
+  if (isSliceableLibraryFile(file, false, 'snapmaker_orca') && onOpenInSlicer) {
+    menuItems.push({
+      label: 'Mở trong Snapmaker Orca U1',
+      icon: <ExternalLink className="w-4 h-4 text-amber-400" />,
+      onClick: () => onOpenInSlicer(file, 'snapmaker_orca'),
+      disabled: !hasPermission('library:read'),
     });
   }
   if (onRunPipeline && useSlicerApi && isSliceableLibraryFile(file, true, desktopSlicer)) {
@@ -1324,7 +1332,7 @@ interface FileActionStripProps {
   file: LibraryFileListItem;
   onPrint: (file: LibraryFileListItem) => void;
   onSlice: (file: LibraryFileListItem) => void;
-  onOpenInSlicer: (file: LibraryFileListItem) => void;
+  onOpenInSlicer: (file: LibraryFileListItem, slicerOverride?: SlicerType) => void;
   onRunPipeline: (file: LibraryFileListItem) => void;
   useSlicerApi: boolean;
   desktopSlicer: SlicerType;
@@ -1737,18 +1745,19 @@ export function FileManagerPage() {
 
   const preferredSlicer: SlicerType = resolveDesktopSlicer(settings?.open_in_slicer, settings?.preferred_slicer);
 
-  const handleOpenInSlicer = useCallback(async (file: LibraryFileListItem) => {
+  const handleOpenInSlicer = useCallback(async (file: LibraryFileListItem, slicerOverride?: SlicerType) => {
+    const targetSlicer = slicerOverride ?? preferredSlicer;
     try {
       const { token } = await api.createLibrarySlicerToken(file.id);
       const path = api.getLibrarySlicerDownloadUrl(file.id, token, file.filename);
-      openInSlicer(`${window.location.origin}${path}`, preferredSlicer);
+      openInSlicer(`${window.location.origin}${path}`, targetSlicer);
     } catch {
       // Fallback to direct URL (works when auth is disabled). With auth on the
       // slicer may then hit a 401, so surface the failure instead of making a
       // permission denial look identical to "no slicer installed".
       showToast(t('fileManager.toast.openInSlicerFailed'), 'error');
       const path = api.getLibraryFileDownloadUrl(file.id);
-      openInSlicer(`${window.location.origin}${path}`, preferredSlicer);
+      openInSlicer(`${window.location.origin}${path}`, targetSlicer);
     }
   }, [preferredSlicer, showToast, t]);
 

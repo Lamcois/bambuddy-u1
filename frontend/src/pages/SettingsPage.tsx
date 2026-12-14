@@ -5551,6 +5551,7 @@ export function SettingsPage() {
                   >
                     <option value="bambu_studio">{t('settings.slicerBambuStudio')}</option>
                     <option value="orcaslicer">{t('settings.slicerOrcaSlicer')}</option>
+                    <option value="snapmaker_orca">Snapmaker Orca (U1)</option>
                   </select>
                   <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-bambu-gray pointer-events-none" />
                 </div>
@@ -5590,7 +5591,7 @@ export function SettingsPage() {
                     onChange={(e) =>
                       updateSetting(
                         'open_in_slicer',
-                        e.target.value === '' ? null : (e.target.value as 'bambu_studio' | 'orcaslicer'),
+                        e.target.value === '' ? null : (e.target.value as 'bambu_studio' | 'orcaslicer' | 'snapmaker_orca'),
                       )
                     }
                     className="w-full px-3 py-2 pr-10 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none appearance-none cursor-pointer"
@@ -5598,6 +5599,7 @@ export function SettingsPage() {
                     <option value="">{t('settings.openInSlicerInherit', 'Same as API slicer')}</option>
                     <option value="bambu_studio">{t('settings.slicerBambuStudio')}</option>
                     <option value="orcaslicer">{t('settings.slicerOrcaSlicer')}</option>
+                    <option value="snapmaker_orca">Snapmaker Orca (U1)</option>
                   </select>
                   <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-bambu-gray pointer-events-none" />
                 </div>

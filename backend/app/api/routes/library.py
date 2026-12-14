@@ -4719,7 +4719,9 @@ async def slice_and_persist(
     # created -- and the library row shows it either way.
     base_name = model_filename.rsplit(".", 1)[0]
     safe_base = safe_path_component(base_name, fallback="sliced", max_bytes=MAX_FILENAME_BYTES - len(b".gcode.3mf"))
-    out_filename = f"{safe_base}.gcode.3mf"
+    is_zip_output = result.content.startswith(b"PK\x03\x04")
+    saved_file_type = "gcode.3mf" if is_zip_output else "gcode"
+    out_filename = f"{safe_base}.gcode.3mf" if is_zip_output else f"{safe_base}.gcode"
     # Write next to the source when the source lives on an external mount
     # (#2810). The folder is loaded here rather than passed in because every
     # caller already has only the id.
@@ -4739,35 +4741,45 @@ async def slice_and_persist(
             target_folder.external_path if target_folder else None,
             external_fallback,
         )
-    # BS/Orca CLIs skip plate_N.png in headless --export-3mf — render +
-    # inject server-side so the library card has a thumbnail. Best-effort:
-    # no-op when the slicer did embed thumbs (desktop Studio path), and
-    # falls through to the unmodified bytes on any render error. In a thread:
-    # a large plate renders for seconds, and on the event loop that stalled
-    # every request and printer connection for as long (#3135).
-    result = result._replace(content=await asyncio.to_thread(inject_plate_thumbnails_if_missing, result.content))
-    out_path.write_bytes(result.content)
+    if is_zip_output:
+        result = result._replace(content=await asyncio.to_thread(inject_plate_thumbnails_if_missing, result.content))
+    saved_bytes = result.content
+    out_path.write_bytes(saved_bytes)
 
-    # Extract thumbnail from the produced 3MF so the library card shows a
-    # preview. Failures here aren't fatal — the file is still useful
-    # without a thumbnail.
+    # Support raw .gcode output (e.g. Snapmaker U1 / Klipper) as well as .gcode.3mf ZIPs.
     thumbnail_relative: str | None = None
     parsed_metadata: dict = {}
-    try:
-        parser = ThreeMFParser(str(out_path))
-        parsed = parser.parse()
-        thumb_data = parsed.get("_thumbnail_data")
-        thumb_ext = parsed.get("_thumbnail_ext", ".png")
-        if thumb_data:
-            thumb_filename = f"{uuid.uuid4().hex}{thumb_ext}"
-            thumb_path = get_library_thumbnails_dir() / thumb_filename
-            thumb_path.write_bytes(thumb_data)
-            thumbnail_relative = to_relative_path(thumb_path)
-        cleaned = _clean_3mf_metadata(parsed)
-        if isinstance(cleaned, dict):
-            parsed_metadata = cleaned
-    except Exception as exc:
-        logger.warning("Failed to parse sliced 3MF metadata for %s: %s", out_filename, exc)
+
+    if not is_zip_output:
+        try:
+            from backend.app.services.gcode_parser import extract_gcode_thumbnail as extract_klipper_thumbnail
+            from backend.app.services.gcode_parser import parse_gcode_metadata
+
+            parsed_metadata = parse_gcode_metadata(out_path)
+            thumb_data = extract_klipper_thumbnail(out_path)
+            if thumb_data:
+                thumb_filename = f"{uuid.uuid4().hex}.png"
+                thumb_path = get_library_thumbnails_dir() / thumb_filename
+                thumb_path.write_bytes(thumb_data)
+                thumbnail_relative = to_relative_path(thumb_path)
+        except Exception as exc:
+            logger.warning("Failed to parse sliced .gcode metadata for %s: %s", out_filename, exc)
+    else:
+        try:
+            parser = ThreeMFParser(str(out_path))
+            parsed = parser.parse()
+            thumb_data = parsed.get("_thumbnail_data")
+            thumb_ext = parsed.get("_thumbnail_ext", ".png")
+            if thumb_data:
+                thumb_filename = f"{uuid.uuid4().hex}{thumb_ext}"
+                thumb_path = get_library_thumbnails_dir() / thumb_filename
+                thumb_path.write_bytes(thumb_data)
+                thumbnail_relative = to_relative_path(thumb_path)
+            cleaned = _clean_3mf_metadata(parsed)
+            if isinstance(cleaned, dict):
+                parsed_metadata = cleaned
+        except Exception as exc:
+            logger.warning("Failed to parse sliced 3MF metadata for %s: %s", out_filename, exc)
 
     # Drop the embedded `print_name` (see _without_print_name) so the sliced
     # row's display falls back to its ".gcode.3mf" filename instead of the
@@ -4798,15 +4810,9 @@ async def slice_and_persist(
         is_external=out_is_external,
         filename=out_filename,
         file_path=_stored_file_path(out_path, out_is_external),
-        # The on-disk payload is a ZIP container — the file_type must
-        # record that so the preview endpoint opens it as a 3MF instead
-        # of returning the ZIP bytes as text/plain (#1709 / yanglei1980).
-        # Earlier code mis-typed sliced rows as "gcode" to share the
-        # plain-G-code badge; that broke the embedded viewer. UI badges
-        # and gates for "gcode.3mf" are explicit at the call sites.
-        file_type="gcode.3mf",
-        file_size=len(result.content),
-        file_hash=hashlib.sha256(result.content).hexdigest(),
+        file_type=saved_file_type,
+        file_size=len(saved_bytes),
+        file_hash=hashlib.sha256(saved_bytes).hexdigest(),
         thumbnail_path=thumbnail_relative,
         file_metadata=metadata,
         source_type="sliced",
