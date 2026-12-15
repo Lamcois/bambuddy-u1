@@ -129,7 +129,18 @@ function normalizeModelFragment(s: string): string {
  * The backend normalises the same prefix in ``_canonical_printer_model``.
  */
 function stripUserClonePrefix(name: string): string {
-  return name.replace(/^#\s*/, '').trim();
+  return name
+    .replace(/^#\s*/, '')
+    .replace(/\s*-\s*Copy(?:\s*\(\d+\))?$/i, '')
+    .trim();
+}
+
+function isSnapmakerU1Name(name: string): boolean {
+  return /snapmaker/i.test(name) || /\bu1\b/i.test(name);
+}
+
+function isBambuPresetName(name: string): boolean {
+  return /@bbl\b|@bambu\s+lab|bambu\s+lab|\ba1\b|\ba1m\b|\bx1[ce]?\b|\bp1[ps]?\b|\bp2s\b|\bh2[dcs]p?\b/i.test(name);
 }
 
 // Bambu Studio's naming convention for bundled presets: the 0.4 nozzle is
@@ -310,9 +321,24 @@ export function presetCompatibility(
   index: PrinterCompatibilityIndex,
 ): PrinterCompatibility {
   if (!selectedPrinterName) return 'unknown';
+  const compat = preset.compatible_printers;
+  const selectedIsU1 = isSnapmakerU1Name(selectedPrinterName);
+
+  // Strict separation between Snapmaker U1 and Bambu Lab printers.
+  if (selectedIsU1) {
+    if (isBambuPresetName(preset.name)) return 'mismatch';
+    if (compat && compat.length > 0) {
+      return compat.some((name) => isSnapmakerU1Name(name)) ? 'match' : 'mismatch';
+    }
+    return isSnapmakerU1Name(preset.name) ? 'match' : 'unknown';
+  }
+  if (isSnapmakerU1Name(preset.name)) return 'mismatch';
+  if (compat && compat.length > 0 && compat.every((name) => isSnapmakerU1Name(name))) {
+    return 'mismatch';
+  }
+
   // (1) Imported presets carry the slicer's own compatible_printers list —
   // authoritative when set.
-  const compat = preset.compatible_printers;
   if (compat && compat.length > 0) {
     // Compared with the clone prefix off both sides: a preset cloned from a
     // system printer lists the *unprefixed* name, and comparing that raw

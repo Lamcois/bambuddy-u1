@@ -57,6 +57,28 @@ def _normalize_category(raw_cat: str) -> str | None:
     return None
 
 
+def _is_a1_bundled(cat: str, name: str, compat: list) -> bool:
+    low = name.lower()
+    compat_str = " ".join(str(c).lower() for c in compat)
+    if "a1 mini" in low or "a1m" in low or "a1 mini" in compat_str:
+        return False
+    if cat == "printer":
+        return "bambu lab a1" in low
+    if compat:
+        return any("bambu lab a1" in str(c).lower() and "mini" not in str(c).lower() for c in compat)
+    return bool(re.search(r"@bbl\s+a1\b|@bambu\s+lab\s+a1\b|\ba1\b", low))
+
+
+def _is_u1_bundled(cat: str, name: str, compat: list) -> bool:
+    low = name.lower()
+    compat_str = " ".join(str(c).lower() for c in compat)
+    if cat == "printer":
+        return "snapmaker u1" in low or bool(re.search(r"\bu1\b", low))
+    if compat:
+        return any("u1" in str(c).lower() or "snapmaker u1" in str(c).lower() for c in compat)
+    return "snapmaker u1" in low or bool(re.search(r"\bu1\b", low)) or ("snapmaker" in low and cat == "filament")
+
+
 def _load_profile_index() -> tuple[dict[str, dict[str, dict]], dict[str, list[dict]]]:
     global _PROFILE_CACHE, _BUNDLED_CACHE
     if _PROFILE_CACHE is not None and _BUNDLED_CACHE is not None:
@@ -67,14 +89,14 @@ def _load_profile_index() -> tuple[dict[str, dict[str, dict]], dict[str, list[di
     seen_bundled: dict[str, set[str]] = {"filament": set(), "printer": set(), "process": set()}
 
     roots = [
-        Path(r"C:\Program Files\Bambu Studio\resources\profiles"),
-        APPDATA / "BambuStudio" / "system",
-        APPDATA / "BambuStudio" / "user",
-        Path(r"C:\Program Files\Snapmaker_Orca_U1\resources\profiles"),
-        APPDATA / "Snapmaker_Orca" / "system",
-        APPDATA / "Snapmaker_Orca" / "user",
+        ("bambu", Path(r"C:\Program Files\Bambu Studio\resources\profiles")),
+        ("bambu", APPDATA / "BambuStudio" / "system"),
+        ("bambu", APPDATA / "BambuStudio" / "user"),
+        ("snapmaker", Path(r"C:\Program Files\Snapmaker_Orca_U1\resources\profiles")),
+        ("snapmaker", APPDATA / "Snapmaker_Orca" / "system"),
+        ("snapmaker", APPDATA / "Snapmaker_Orca" / "user"),
     ]
-    for root in roots:
+    for source_kind, root in roots:
         if not root.exists():
             continue
         for p in root.rglob("*.json"):
@@ -90,13 +112,23 @@ def _load_profile_index() -> tuple[dict[str, dict[str, dict]], dict[str, list[di
             name = str(data.get("name") or p.stem)
             by_cat[cat][name] = data
             if str(data.get("instantiation", "")).lower() == "true" and name not in seen_bundled[cat]:
-                seen_bundled[cat].add(name)
-                bundled[cat].append(
-                    {
-                        "name": name,
-                        "base_id": str(data.get("setting_id") or name),
-                    }
+                compat = data.get("compatible_printers")
+                compat_list = compat if isinstance(compat, list) else []
+                keep = (
+                    _is_a1_bundled(cat, name, compat_list)
+                    if source_kind == "bambu"
+                    else _is_u1_bundled(cat, name, compat_list)
                 )
+                if not keep:
+                    continue
+                seen_bundled[cat].add(name)
+                entry: dict = {
+                    "name": name,
+                    "base_id": str(data.get("setting_id") or name),
+                }
+                if compat_list:
+                    entry["compatible_printers"] = compat_list
+                bundled[cat].append(entry)
 
     for cat in bundled:
         bundled[cat].sort(key=lambda item: item["name"].lower())

@@ -1002,7 +1002,7 @@ interface FileCardProps {
   onDelete: (id: number) => void;
   onDownload: (id: number) => void;
   onPrint?: (file: LibraryFileListItem) => void;
-  onSlice?: (file: LibraryFileListItem) => void;
+  onSlice?: (file: LibraryFileListItem, family?: 'bambu' | 'snapmaker') => void;
   onOpenInSlicer?: (file: LibraryFileListItem, slicerOverride?: SlicerType) => void;
   onRunPipeline?: (file: LibraryFileListItem) => void;
   useSlicerApi?: boolean;
@@ -1073,6 +1073,22 @@ function FileCard({ file, isSelected, onSelect, onDelete, onDownload, onPrint, o
       disabled: !hasPermission('pipelines:run'),
       title: !hasPermission('pipelines:run') ? t('library.runWithPipeline.noPermission') : undefined,
     });
+  }
+  if (useSlicerApi && isSliceableLibraryFile(file, true, desktopSlicer) && onSlice) {
+    menuItems.push(
+      {
+        label: 'Slice Bambu (A1)',
+        icon: <Cog className="w-4 h-4 text-emerald-400" />,
+        onClick: () => onSlice(file, 'bambu'),
+        disabled: !canSlice,
+      },
+      {
+        label: 'Slice Snap (U1)',
+        icon: <Cog className="w-4 h-4 text-amber-400" />,
+        onClick: () => onSlice(file, 'snapmaker'),
+        disabled: !canSlice,
+      },
+    );
   }
   if (onPreview && isPreviewableLibraryFile(file)) {
     const modelPreview = isModelPreview(file);
@@ -1331,7 +1347,7 @@ function FileCard({ file, isSelected, onSelect, onDelete, onDownload, onPrint, o
 interface FileActionStripProps {
   file: LibraryFileListItem;
   onPrint: (file: LibraryFileListItem) => void;
-  onSlice: (file: LibraryFileListItem) => void;
+  onSlice: (file: LibraryFileListItem, family?: 'bambu' | 'snapmaker') => void;
   onOpenInSlicer: (file: LibraryFileListItem, slicerOverride?: SlicerType) => void;
   onRunPipeline: (file: LibraryFileListItem) => void;
   useSlicerApi: boolean;
@@ -1404,6 +1420,36 @@ function FileActionStrip({ file, onPrint, onSlice, onOpenInSlicer, onRunPipeline
         >
           <Play className="w-4 h-4" />
         </button>
+      )}
+      {useSlicerApi && isSliceableLibraryFile(file, true, desktopSlicer) && (
+        <>
+          <button
+            tabIndex={tabIndex}
+            onClick={() => canSlice && onSlice(file, 'bambu')}
+            className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+              canSlice
+                ? 'bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30'
+                : 'text-bambu-gray/50 cursor-not-allowed'
+            }`}
+            title="Slice Bambu (A1)"
+            disabled={!canSlice}
+          >
+            Slice Bambu
+          </button>
+          <button
+            tabIndex={tabIndex}
+            onClick={() => canSlice && onSlice(file, 'snapmaker')}
+            className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+              canSlice
+                ? 'bg-amber-500/20 text-amber-400 hover:bg-amber-500/30'
+                : 'text-bambu-gray/50 cursor-not-allowed'
+            }`}
+            title="Slice Snap (U1)"
+            disabled={!canSlice}
+          >
+            Slice Snap
+          </button>
+        </>
       )}
       {isModelPreview(file) && (
         <button
@@ -1626,6 +1672,11 @@ export function FileManagerPage() {
   const [deleteConfirm, setDeleteConfirm] = useState<{ type: 'file' | 'folder' | 'bulk'; id: number; count?: number } | null>(null);
   const [printFile, setPrintFile] = useState<LibraryFileListItem | null>(null);
   const [sliceFile, setSliceFile] = useState<LibraryFileListItem | null>(null);
+  const [slicePrinterFamily, setSlicePrinterFamily] = useState<'bambu' | 'snapmaker' | undefined>(undefined);
+  const openSliceModal = useCallback((file: LibraryFileListItem, family?: 'bambu' | 'snapmaker') => {
+    setSlicePrinterFamily(family);
+    setSliceFile(file);
+  }, []);
   const [showCombineModal, setShowCombineModal] = useState(false);
   // A file just built by "Combine to 3MF", handed straight to the SliceModal.
   const [sliceCombined, setSliceCombined] = useState<{ id: number; filename: string } | null>(null);
@@ -2276,7 +2327,7 @@ export function FileManagerPage() {
   // Shared by the list row and the columns view (see FileActionStrip).
   const fileActionProps = {
     onPrint: setPrintFile,
-    onSlice: setSliceFile,
+    onSlice: openSliceModal,
     onOpenInSlicer: handleOpenInSlicer,
     onRunPipeline: setRunPipelineFile,
     useSlicerApi: settings?.use_slicer_api ?? false,
@@ -3627,7 +3678,7 @@ export function FileManagerPage() {
                     onDelete={(id) => setDeleteConfirm({ type: 'file', id })}
                     onDownload={handleDownload}
                     onPrint={setPrintFile}
-                    onSlice={setSliceFile}
+                    onSlice={openSliceModal}
                     onOpenInSlicer={handleOpenInSlicer}
                     desktopSlicer={preferredSlicer}
                     onRunPipeline={setRunPipelineFile}
@@ -3947,7 +3998,11 @@ export function FileManagerPage() {
       {sliceFile && (
         <SliceModal
           source={{ kind: 'libraryFile', id: sliceFile.id, filename: sliceFile.filename }}
-          onClose={() => setSliceFile(null)}
+          preferredPrinterFamily={slicePrinterFamily}
+          onClose={() => {
+            setSliceFile(null);
+            setSlicePrinterFamily(undefined);
+          }}
         />
       )}
 

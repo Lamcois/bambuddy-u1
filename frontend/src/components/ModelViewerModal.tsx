@@ -144,6 +144,7 @@ function SlicerSplitButton({ icon, label, dropdownLabel, onPrimary, items }: Sli
 export function ModelViewerModal({ archiveId, libraryFileId, title, fileType, onClose, onSliceWithBambuddy, onSnapshot }: ModelViewerModalProps) {
   const { t } = useTranslation();
   const { showToast } = useToast();
+  const [platePreset, setPlatePreset] = useState<'auto' | 'a1' | 'u1'>('auto');
   const { data: settings } = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
   // Desktop "Open in Slicer" target — falls back to preferred_slicer when the
   // user hasn't explicitly chosen a different desktop slicer (#1329). This
@@ -464,6 +465,32 @@ export function ModelViewerModal({ archiveId, libraryFileId, title, fileType, on
       }
       actions={
         <>
+          <div className="inline-flex items-center rounded-lg border border-bambu-dark-tertiary bg-bambu-dark p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setPlatePreset('auto')}
+              className={`px-2 py-1 rounded ${platePreset === 'auto' ? 'bg-bambu-dark-tertiary text-white font-medium' : 'text-bambu-gray hover:text-white'}`}
+              title="Bàn in mặc định theo file"
+            >
+              Auto
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlatePreset('a1')}
+              className={`px-2 py-1 rounded ${platePreset === 'a1' ? 'bg-emerald-500/20 text-emerald-400 font-medium' : 'text-bambu-gray hover:text-white'}`}
+              title="Bàn in Bambu Lab A1 (256×256×256 mm)"
+            >
+              Bàn A1
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlatePreset('u1')}
+              className={`px-2 py-1 rounded ${platePreset === 'u1' ? 'bg-amber-500/20 text-amber-400 font-medium' : 'text-bambu-gray hover:text-white'}`}
+              title="Bàn in Snapmaker U1 (270×270×270 mm)"
+            >
+              Bàn U1
+            </button>
+          </div>
           {useBambuddySlicer ? (
             <SlicerSplitButton
               icon={<Cog className="w-4 h-4" />}
@@ -754,7 +781,13 @@ export function ModelViewerModal({ archiveId, libraryFileId, title, fileType, on
                       ? api.getSource3mfDownloadUrl(archiveId!)
                       : api.getArchiveDownload(archiveId!))}
                   fileType={fileType}
-                  buildVolume={capabilities.build_volume}
+                  buildVolume={
+                    platePreset === 'a1'
+                      ? { x: 256, y: 256, z: 256 }
+                      : platePreset === 'u1'
+                        ? { x: 270, y: 270, z: 270 }
+                        : capabilities.build_volume
+                  }
                   filamentColors={capabilities.filament_colors}
                   selectedPlateId={selectedPlateId}
                   className="w-full h-full"

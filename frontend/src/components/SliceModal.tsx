@@ -46,6 +46,7 @@ interface SliceModalProps {
   // Start with auto-arrange ticked. Set when the source was just built by
   // "Combine to 3MF": its objects only become a sensible plate once arranged.
   defaultAutoArrange?: boolean;
+  preferredPrinterFamily?: 'bambu' | 'snapmaker';
 }
 
 function toRefValue(ref: PresetRef | null): string {
@@ -210,7 +211,7 @@ function colourInputValue(raw: string | null | undefined): string {
     : SLICER_DEFAULT_COLOUR;
 }
 
-export function SliceModal({ source, onClose, defaultAutoArrange = false }: SliceModalProps) {
+export function SliceModal({ source, onClose, defaultAutoArrange = false, preferredPrinterFamily }: SliceModalProps) {
   const { t } = useTranslation();
   const { trackJob } = useSliceJobTracker();
   const queryClient = useQueryClient();
@@ -551,12 +552,36 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
     const data = presetsQuery.data;
     if (!data) return;
     if (printerPreset == null) {
+      let picked: PresetRef | null = null;
+      if (preferredPrinterFamily) {
+        const tiers: PresetSource[] = ['local', 'standard', 'cloud', 'orca_cloud'];
+        const isMatch = (name: string) =>
+          preferredPrinterFamily === 'snapmaker'
+            ? /snapmaker|\bu1\b/i.test(name)
+            : /bambu\s+lab\s+a1\b/i.test(name) && !/mini/i.test(name);
+        for (const tier of tiers) {
+          const hit = (data.printer[tier] ?? []).find((p) => isMatch(p.name));
+          if (hit) {
+            picked = { source: tier, id: hit.id };
+            break;
+          }
+        }
+        if (!picked && preferredPrinterFamily === 'bambu') {
+          for (const tier of tiers) {
+            const hit = (data.printer[tier] ?? []).find((p) => /bambu/i.test(p.name));
+            if (hit) {
+              picked = { source: tier, id: hit.id };
+              break;
+            }
+          }
+        }
+      }
       setPrinterPreset(
-        findPresetByName(data, 'printer', embeddedPrinter) ?? pickDefault(data, 'printer'),
+        picked ?? findPresetByName(data, 'printer', embeddedPrinter) ?? pickDefault(data, 'printer'),
       );
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [presetsQuery.data, embeddedPrinter]);
+  }, [presetsQuery.data, embeddedPrinter, preferredPrinterFamily]);
 
   // Process pre-pick / re-pick (#1325): defaults to a process compatible with
   // the selected printer, and re-defaults when a printer change leaves the
