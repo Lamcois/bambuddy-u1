@@ -277,6 +277,14 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
   const [autoArrange, setAutoArrange] = useState(defaultAutoArrange);
 
   const [show3dPane, setShow3dPane] = useState(true);
+  const previewFilamentColors = useMemo<string[] | undefined>(() => {
+    if (filamentSlots.length === 0) return undefined;
+    return filamentSlots.map((slot, i) => {
+      const raw = filamentColours[i] || slot.color || '#00ae42';
+      return raw.startsWith('#') ? raw : `#${raw}`;
+    });
+  }, [filamentSlots, filamentColours]);
+
   const [previewTab, setPreviewTab] = useState<'prepare' | 'gcode'>('prepare');
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [activeJobProgress, setActiveJobProgress] = useState<SliceJobProgress | null>(null);
@@ -1371,6 +1379,7 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
                   url={sourceModelUrl}
                   fileType={sourceFileType}
                   buildVolume={previewBuildVolume}
+                  filamentColors={previewFilamentColors}
                   selectedPlateId={selectedPlate}
                   className="w-full h-full"
                 />

@@ -145,6 +145,49 @@ interface MeshData {
   vertices: number[];
   triangles: number[];
   extruder: number; // Per-mesh extruder index for coloring
+  triangleExtruders?: number[]; // Optional per-triangle extruder from 3MF paint_color
+}
+
+/**
+ * Decode Bambu Studio / OrcaSlicer 3MF `paint_color` (reverse-nibble MMU
+ * segmentation tree) into a 0-based extruder index.
+ */
+function decodePaintColorExtruder(paintColor: string | null, defaultExtruder: number): number {
+  if (!paintColor) return defaultExtruder;
+  const trimmed = paintColor.trim();
+  if (!trimmed) return defaultExtruder;
+
+  let cursor = trimmed.length - 1;
+  const readNibble = (): number => {
+    if (cursor < 0) return 0;
+    const val = parseInt(trimmed[cursor--], 16);
+    return Number.isFinite(val) ? val : 0;
+  };
+
+  const readNode = (depth: number): number | null => {
+    if (cursor < 0 || depth > 12) return null;
+    const code = readNibble();
+    const split = code & 0x3;
+    if (split === 0) {
+      const state = (code >> 2) & 0x3;
+      if (state === 0) return null;
+      if (state === 1) return 0;
+      if (state === 2) return 1;
+      const ext = readNibble();
+      return ext + 2;
+    }
+    const childCount = split + 1;
+    let firstColored: number | null = null;
+    for (let i = 0; i < childCount; i++) {
+      const child = readNode(depth + 1);
+      if (firstColored === null && child !== null) {
+        firstColored = child;
+      }
+    }
+    return firstColored;
+  };
+
+  return readNode(0) ?? defaultExtruder;
 }
 
 interface ObjectData {
@@ -235,6 +278,8 @@ async function parseMeshFromDoc(doc: Document, defaultExtruder: number = 0): Pro
     }
 
     const triangleElements = meshEl.getElementsByTagName('triangle');
+    const triangleExtruders: number[] = [];
+    let hasPaintColor = false;
     for (let k = 0; k < triangleElements.length; k++) {
       const t = triangleElements[k];
       triangles.push(
@@ -242,13 +287,25 @@ async function parseMeshFromDoc(doc: Document, defaultExtruder: number = 0): Pro
         parseInt(t.getAttribute('v2') || '0'),
         parseInt(t.getAttribute('v3') || '0')
       );
+      const paintAttr = t.getAttribute('paint_color');
+      if (paintAttr) {
+        hasPaintColor = true;
+        triangleExtruders.push(decodePaintColorExtruder(paintAttr, defaultExtruder));
+      } else {
+        triangleExtruders.push(defaultExtruder);
+      }
       if (k > 0 && k % YIELD_EVERY_N_TRIANGLES === 0) {
         await nextTick();
       }
     }
 
     if (vertices.length > 0 && triangles.length > 0) {
-      meshes.push({ vertices, triangles, extruder: defaultExtruder });
+      meshes.push({
+        vertices,
+        triangles,
+        extruder: defaultExtruder,
+        ...(hasPaintColor ? { triangleExtruders } : {}),
+      });
     }
   }
   return meshes;
@@ -507,6 +564,8 @@ async function parse3MF(arrayBuffer: ArrayBuffer): Promise<Parsed3MFData> {
       }
 
       const triangleElements = meshEl.getElementsByTagName('triangle');
+      const triangleExtruders: number[] = [];
+      let hasPaintColor = false;
       for (let k = 0; k < triangleElements.length; k++) {
         const t = triangleElements[k];
         triangles.push(
@@ -514,13 +573,25 @@ async function parse3MF(arrayBuffer: ArrayBuffer): Promise<Parsed3MFData> {
           parseInt(t.getAttribute('v2') || '0'),
           parseInt(t.getAttribute('v3') || '0')
         );
+        const paintAttr = t.getAttribute('paint_color');
+        if (paintAttr) {
+          hasPaintColor = true;
+          triangleExtruders.push(decodePaintColorExtruder(paintAttr, defaultExtruder));
+        } else {
+          triangleExtruders.push(defaultExtruder);
+        }
         if (k > 0 && k % YIELD_EVERY_N_TRIANGLES === 0) {
           await nextTick();
         }
       }
 
       if (vertices.length > 0 && triangles.length > 0) {
-        meshes.push({ vertices, triangles, extruder: defaultExtruder });
+        meshes.push({
+          vertices,
+          triangles,
+          extruder: defaultExtruder,
+          ...(hasPaintColor ? { triangleExtruders } : {}),
+        });
       }
     }
 
@@ -561,7 +632,21 @@ async function parse3MF(arrayBuffer: ArrayBuffer): Promise<Parsed3MFData> {
                 v.applyMatrix4(compTransform);
                 transformedVertices.push(v.x, v.y, v.z);
               }
-              meshes.push({ vertices: transformedVertices, triangles: mesh.triangles, extruder: mesh.extruder });
+              let tris = mesh.triangles;
+              if (compTransform.determinant() < 0) {
+                tris = [...mesh.triangles];
+                for (let k = 0; k < tris.length; k += 3) {
+                  const tmp = tris[k + 1];
+                  tris[k + 1] = tris[k + 2];
+                  tris[k + 2] = tmp;
+                }
+              }
+              meshes.push({
+                vertices: transformedVertices,
+                triangles: tris,
+                extruder: mesh.extruder,
+                triangleExtruders: mesh.triangleExtruders,
+              });
             } else {
               meshes.push(mesh);
             }
@@ -599,13 +684,14 @@ async function parse3MF(arrayBuffer: ArrayBuffer): Promise<Parsed3MFData> {
 function createGeometryFromMesh(mesh: MeshData): THREE.BufferGeometry {
   const geometry = new THREE.BufferGeometry();
 
-  // Convert from 3MF Z-up to Three.js Y-up coordinate system
-  // 3MF: X right, Y back, Z up -> Three.js: X right, Y up, Z forward
+  // Convert from 3MF Z-up to Three.js Y-up coordinate system (-90 deg around X)
+  // 3MF: X right, Y back, Z up -> Three.js: X right, Y up, Z front (-Y)
+  // Keeping det = +1 preserves outward triangle winding and surface normals.
   const positions = new Float32Array(mesh.vertices.length);
   for (let i = 0; i < mesh.vertices.length; i += 3) {
-    positions[i] = mesh.vertices[i];       // X stays X
+    positions[i] = mesh.vertices[i];        // X stays X
     positions[i + 1] = mesh.vertices[i + 2]; // Y becomes Z (up)
-    positions[i + 2] = mesh.vertices[i + 1]; // Z becomes Y
+    positions[i + 2] = -mesh.vertices[i + 1]; // Z becomes -Y (right-handed)
   }
 
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
@@ -669,11 +755,57 @@ function buildModelGroup(
     : buildItems.filter((item) => item.plateId === selectedPlateId);
   const activeBuildItems = plateFilteredItems.length > 0 ? plateFilteredItems : buildItems;
 
+  const addMeshToBuckets = (vertices: number[], meshData: MeshData, defaultExt: number, reverseWinding: boolean) => {
+    const triExt = meshData.triangleExtruders;
+    if (!triExt || triExt.length * 3 !== meshData.triangles.length) {
+      let tris = meshData.triangles;
+      if (reverseWinding) {
+        tris = [...meshData.triangles];
+        for (let k = 0; k < tris.length; k += 3) {
+          const tmp = tris[k + 1];
+          tris[k + 1] = tris[k + 2];
+          tris[k + 2] = tmp;
+        }
+      }
+      const geometry = createGeometryFromMesh({ vertices, triangles: tris, extruder: defaultExt });
+      if (!geometriesByExtruder.has(defaultExt)) {
+        geometriesByExtruder.set(defaultExt, []);
+      }
+      geometriesByExtruder.get(defaultExt)!.push(geometry);
+      return;
+    }
+
+    const trisByExt = new Map<number, number[]>();
+    const triCount = triExt.length;
+    for (let t = 0; t < triCount; t++) {
+      const ext = triExt[t] ?? defaultExt;
+      let bucket = trisByExt.get(ext);
+      if (!bucket) {
+        bucket = [];
+        trisByExt.set(ext, bucket);
+      }
+      const base = t * 3;
+      if (reverseWinding) {
+        bucket.push(meshData.triangles[base], meshData.triangles[base + 2], meshData.triangles[base + 1]);
+      } else {
+        bucket.push(meshData.triangles[base], meshData.triangles[base + 1], meshData.triangles[base + 2]);
+      }
+    }
+    for (const [ext, tris] of trisByExt) {
+      const geometry = createGeometryFromMesh({ vertices, triangles: tris, extruder: ext });
+      if (!geometriesByExtruder.has(ext)) {
+        geometriesByExtruder.set(ext, []);
+      }
+      geometriesByExtruder.get(ext)!.push(geometry);
+    }
+  };
+
   // If we have build items, use them for positioning
   if (activeBuildItems.length > 0) {
     for (const item of activeBuildItems) {
       const objectData = objects.get(item.objectId);
       if (!objectData) continue;
+      const isMirrored = item.transform.determinant() < 0;
 
       for (const meshData of objectData.meshes) {
         // Use mesh's extruder, or item override, or object default
@@ -690,30 +822,14 @@ function buildModelGroup(
           v.applyMatrix4(item.transform);
           transformedVertices.push(v.x, v.y, v.z);
         }
-        // Now create geometry with coordinate conversion
-        const geometry = createGeometryFromMesh({
-          vertices: transformedVertices,
-          triangles: meshData.triangles,
-          extruder: extruder,
-        });
-
-        if (!geometriesByExtruder.has(extruder)) {
-          geometriesByExtruder.set(extruder, []);
-        }
-        geometriesByExtruder.get(extruder)!.push(geometry);
+        addMeshToBuckets(transformedVertices, meshData, extruder, isMirrored);
       }
     }
   } else {
     // Fallback: just add all objects without transforms
     for (const objectData of objects.values()) {
       for (const meshData of objectData.meshes) {
-        // Use per-mesh extruder
-        const extruder = meshData.extruder;
-        const geometry = createGeometryFromMesh(meshData);
-        if (!geometriesByExtruder.has(extruder)) {
-          geometriesByExtruder.set(extruder, []);
-        }
-        geometriesByExtruder.get(extruder)!.push(geometry);
+        addMeshToBuckets(meshData.vertices, meshData, meshData.extruder, false);
       }
     }
   }
@@ -915,6 +1031,7 @@ export function ModelViewer({
     const gridSize = Math.max(buildVolume.x, buildVolume.y);
     const gridDivisions = Math.ceil(gridSize / 16);
     const gridHelper = new THREE.GridHelper(gridSize, gridDivisions, 0x444444, 0x333333);
+    gridHelper.position.y = -0.35; // Below model bottom (Y=0) to avoid Z-fighting
     scene.add(gridHelper);
     gridRef.current = gridHelper;
 
@@ -1133,18 +1250,18 @@ export function ModelViewer({
     if (!isPlainModel && selectedPlateId != null && parsedData!.buildItems.length > 0 && selectedPlateBounds) {
       const plateBox = new THREE.Box3().setFromObject(group);
       plateOffsetX = plateBox.min.x - selectedPlateBounds.minX;
-      plateOffsetZ = plateBox.min.z - selectedPlateBounds.minY;
+      plateOffsetZ = plateBox.max.z + selectedPlateBounds.minY;
     }
 
     const plateCenterX = buildVolume.x / 2;
-    const plateCenterZ = buildVolume.y / 2;
+    const plateCenterZ = -buildVolume.y / 2;
 
     if (!isPlainModel && selectedPlateId != null && parsedData!.buildItems.length > 0 && selectedPlateBounds) {
       group.position.x = centerOffsetX - plateOffsetX;
       group.position.z = centerOffsetZ - plateOffsetZ;
     } else if (!isPlainModel && selectedPlateId != null && selectedPlateOffset) {
       group.position.x = centerOffsetX + (plateCenterX - selectedPlateOffset.offsetX);
-      group.position.z = centerOffsetZ + (plateCenterZ - selectedPlateOffset.offsetY);
+      group.position.z = centerOffsetZ + (plateCenterZ + selectedPlateOffset.offsetY);
     } else if (shouldCenterOnPlate) {
       group.position.x = centerOffsetX + plateCenterX;
       group.position.z = centerOffsetZ + plateCenterZ;
