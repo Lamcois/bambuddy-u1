@@ -20,6 +20,8 @@ import {
   Settings2,
   Layers,
   AlertCircle,
+  CheckSquare,
+  Square,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { LocalPreset, LocalPresetsResponse } from '../api/client';
@@ -560,6 +562,9 @@ function PresetCard({
   onDelete,
   onExpand,
   isExpanded,
+  selectMode,
+  isSelected,
+  onToggleSelect,
 }: {
   preset: LocalPreset;
   onEdit: (preset: LocalPreset) => void;
@@ -567,6 +572,9 @@ function PresetCard({
   onDelete: (id: number) => void;
   onExpand: (id: number | null) => void;
   isExpanded: boolean;
+  selectMode?: boolean;
+  isSelected?: boolean;
+  onToggleSelect?: (id: number) => void;
 }) {
   const machine = detectPresetMachine(preset);
   const { t } = useTranslation();
@@ -602,9 +610,33 @@ function PresetCard({
   }
 
   return (
-    <Card className="bg-bambu-dark border-bambu-dark-tertiary hover:border-bambu-dark-tertiary/80 transition-colors">
+    <Card
+      onClick={selectMode && onToggleSelect ? () => onToggleSelect(preset.id) : undefined}
+      className={`bg-bambu-dark transition-colors ${
+        selectMode ? 'cursor-pointer ' : ''
+      }${
+        selectMode && isSelected
+          ? 'border-bambu-green bg-bambu-green/5'
+          : 'border-bambu-dark-tertiary hover:border-bambu-dark-tertiary/80'
+      }`}
+    >
       <CardContent className="p-3">
         <div className="flex items-start justify-between gap-2">
+          {selectMode && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSelect?.(preset.id);
+              }}
+              className={`mt-0.5 flex-shrink-0 transition-colors ${
+                isSelected ? 'text-bambu-green' : 'text-bambu-gray hover:text-white'
+              }`}
+              title={isSelected ? 'Bỏ chọn' : 'Chọn'}
+            >
+              {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+            </button>
+          )}
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 mb-1">
               {/* 1) Color dot — always shown for filament presets, dimmed if no explicit colour */}
@@ -757,6 +789,9 @@ export function LocalProfilesView() {
   const [isDragging, setIsDragging] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<number | null>(null);
   const [editorState, setEditorState] = useState<EditorModalState | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [bulkDeleteConfirm, setBulkDeleteConfirm] = useState(false);
 
   const { data: presets, isLoading } = useQuery({
     queryKey: ['localPresets'],
@@ -831,6 +866,80 @@ export function LocalProfilesView() {
       showToast(t('profiles.localProfiles.toast.deleted'));
     },
   });
+
+  const bulkDeleteMutation = useMutation({
+    mutationFn: async (ids: number[]) => {
+      const results = await Promise.allSettled(ids.map((id) => api.deleteLocalPreset(id)));
+      const deletedIds = ids.filter((_, idx) => results[idx].status === 'fulfilled');
+      const failedCount = results.length - deletedIds.length;
+      return { deletedIds, failedCount };
+    },
+    onSuccess: ({ deletedIds, failedCount }) => {
+      if (deletedIds.length > 0) {
+        const deletedSet = new Set(deletedIds);
+        queryClient.setQueryData<LocalPresetsResponse>(['localPresets'], (old) => {
+          if (!old) return old;
+          return {
+            filament: old.filament.filter((p) => !deletedSet.has(p.id)),
+            printer: old.printer.filter((p) => !deletedSet.has(p.id)),
+            process: old.process.filter((p) => !deletedSet.has(p.id)),
+          };
+        });
+      }
+      queryClient.invalidateQueries({ queryKey: ['localPresets'] });
+      queryClient.invalidateQueries({ queryKey: ['slicerPresets'] });
+      setSelectedIds(new Set());
+      setSelectMode(false);
+      setBulkDeleteConfirm(false);
+      if (failedCount > 0) {
+        showToast(`Đã xóa ${deletedIds.length} profile, lỗi ${failedCount} profile`, 'warning');
+      } else {
+        showToast(`Đã xóa ${deletedIds.length} profile`);
+      }
+    },
+    onError: (err: Error) => {
+      showToast(err.message, 'error');
+    },
+  });
+
+  const toggleSelect = useCallback((id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const toggleGroupSelect = useCallback((items: LocalPreset[]) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const allSelected = items.length > 0 && items.every((p) => next.has(p.id));
+      for (const p of items) {
+        if (allSelected) next.delete(p.id);
+        else next.add(p.id);
+      }
+      return next;
+    });
+  }, []);
+
+  const selectAllVisible = useCallback((items: LocalPreset[]) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const allSelected = items.length > 0 && items.every((p) => next.has(p.id));
+      for (const p of items) {
+        if (allSelected) next.delete(p.id);
+        else next.add(p.id);
+      }
+      return next;
+    });
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+    setSelectMode(false);
+    setBulkDeleteConfirm(false);
+  }, []);
 
   const handleFiles = useCallback((files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -983,6 +1092,20 @@ export function LocalProfilesView() {
               ))}
             </div>
           )}
+          {hasPermission('settings:update') && hasAnyPresets && (
+            <Button
+              variant={selectMode ? 'primary' : 'secondary'}
+              size="sm"
+              onClick={() => {
+                if (selectMode) clearSelection();
+                else setSelectMode(true);
+              }}
+              className="shrink-0"
+            >
+              <CheckSquare className="w-4 h-4" />
+              {selectMode ? 'Đang chọn nhiều' : 'Chọn nhiều'}
+            </Button>
+          )}
           {hasPermission('settings:update') && (
             <Button size="sm" onClick={openCreateModal} className="shrink-0">
               <Plus className="w-4 h-4" />
@@ -991,6 +1114,53 @@ export function LocalProfilesView() {
           )}
         </div>
       )}
+
+      {/* Bulk Selection Action Bar */}
+      {selectMode && hasAnyPresets && (() => {
+        const allVisible = [...filaments, ...processes, ...printers];
+        const allVisibleSelected = allVisible.length > 0 && allVisible.every((p) => selectedIds.has(p.id));
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-bambu-dark border border-bambu-green/40 rounded-lg">
+            <div className="flex items-center gap-3 text-xs">
+              <span className="text-white font-medium">
+                Đã chọn <span className="text-bambu-green">{selectedIds.size}</span> profile
+              </span>
+              {allVisible.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => selectAllVisible(allVisible)}
+                  className="text-bambu-green hover:underline"
+                >
+                  {allVisibleSelected ? `Bỏ chọn tất cả (${allVisible.length})` : `Chọn tất cả (${allVisible.length})`}
+                </button>
+              )}
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="text-bambu-gray hover:text-white"
+                >
+                  Bỏ chọn
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={clearSelection}>
+                Hủy chọn
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={selectedIds.size === 0 || bulkDeleteMutation.isPending}
+                onClick={() => setBulkDeleteConfirm(true)}
+              >
+                <Trash2 className="w-4 h-4" />
+                Xóa đã chọn ({selectedIds.size})
+              </Button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* No presets imported at all */}
       {!hasAnyPresets && !isLoading && (
@@ -1015,12 +1185,23 @@ export function LocalProfilesView() {
           {/* Filament Column */}
           {filaments.length > 0 && (
             <div>
-              <div className="flex items-center gap-2 mb-3">
-                <Droplet className="w-4 h-4 text-bambu-green" />
-                <h3 className="text-sm font-medium text-white">
-                  {t('profiles.localProfiles.filament')}
-                </h3>
-                <span className="text-xs text-bambu-gray">({filaments.length})</span>
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <div className="flex items-center gap-2">
+                  <Droplet className="w-4 h-4 text-bambu-green" />
+                  <h3 className="text-sm font-medium text-white">
+                    {t('profiles.localProfiles.filament')}
+                  </h3>
+                  <span className="text-xs text-bambu-gray">({filaments.length})</span>
+                </div>
+                {selectMode && (
+                  <button
+                    type="button"
+                    onClick={() => toggleGroupSelect(filaments)}
+                    className="text-xs text-bambu-green hover:underline"
+                  >
+                    {filaments.every((p) => selectedIds.has(p.id)) ? 'Bỏ nhóm' : 'Chọn nhóm'}
+                  </button>
+                )}
               </div>
               <div className="space-y-2">
                 {filaments.map(p => (
@@ -1032,6 +1213,9 @@ export function LocalProfilesView() {
                     onDelete={(id) => setDeleteConfirm(id)}
                     onExpand={setExpandedId}
                     isExpanded={expandedId === p.id}
+                    selectMode={selectMode}
+                    isSelected={selectedIds.has(p.id)}
+                    onToggleSelect={toggleSelect}
                   />
                 ))}
               </div>
@@ -1041,12 +1225,23 @@ export function LocalProfilesView() {
           {/* Process Column */}
           {processes.length > 0 && (
             <div>
-              <div className="flex items-center gap-2 mb-3">
-                <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                <h3 className="text-sm font-medium text-white">
-                  {t('profiles.localProfiles.process')}
-                </h3>
-                <span className="text-xs text-bambu-gray">({processes.length})</span>
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <div className="flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <h3 className="text-sm font-medium text-white">
+                    {t('profiles.localProfiles.process')}
+                  </h3>
+                  <span className="text-xs text-bambu-gray">({processes.length})</span>
+                </div>
+                {selectMode && (
+                  <button
+                    type="button"
+                    onClick={() => toggleGroupSelect(processes)}
+                    className="text-xs text-bambu-green hover:underline"
+                  >
+                    {processes.every((p) => selectedIds.has(p.id)) ? 'Bỏ nhóm' : 'Chọn nhóm'}
+                  </button>
+                )}
               </div>
               <div className="space-y-2">
                 {processes.map(p => (
@@ -1058,6 +1253,9 @@ export function LocalProfilesView() {
                     onDelete={(id) => setDeleteConfirm(id)}
                     onExpand={setExpandedId}
                     isExpanded={expandedId === p.id}
+                    selectMode={selectMode}
+                    isSelected={selectedIds.has(p.id)}
+                    onToggleSelect={toggleSelect}
                   />
                 ))}
               </div>
@@ -1067,12 +1265,23 @@ export function LocalProfilesView() {
           {/* Printer Column */}
           {printers.length > 0 && (
             <div>
-              <div className="flex items-center gap-2 mb-3">
-                <Settings2 className="w-4 h-4 text-orange-600 dark:text-orange-400" />
-                <h3 className="text-sm font-medium text-white">
-                  {t('profiles.localProfiles.printer')}
-                </h3>
-                <span className="text-xs text-bambu-gray">({printers.length})</span>
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <div className="flex items-center gap-2">
+                  <Settings2 className="w-4 h-4 text-orange-600 dark:text-orange-400" />
+                  <h3 className="text-sm font-medium text-white">
+                    {t('profiles.localProfiles.printer')}
+                  </h3>
+                  <span className="text-xs text-bambu-gray">({printers.length})</span>
+                </div>
+                {selectMode && (
+                  <button
+                    type="button"
+                    onClick={() => toggleGroupSelect(printers)}
+                    className="text-xs text-bambu-green hover:underline"
+                  >
+                    {printers.every((p) => selectedIds.has(p.id)) ? 'Bỏ nhóm' : 'Chọn nhóm'}
+                  </button>
+                )}
               </div>
               <div className="space-y-2">
                 {printers.map(p => (
@@ -1084,6 +1293,9 @@ export function LocalProfilesView() {
                     onDelete={(id) => setDeleteConfirm(id)}
                     onExpand={setExpandedId}
                     isExpanded={expandedId === p.id}
+                    selectMode={selectMode}
+                    isSelected={selectedIds.has(p.id)}
+                    onToggleSelect={toggleSelect}
                   />
                 ))}
               </div>
@@ -1106,6 +1318,35 @@ export function LocalProfilesView() {
             setEditorState(null);
           }}
         />
+      )}
+
+      {/* Bulk Delete Confirmation Modal */}
+      {bulkDeleteConfirm && selectedIds.size > 0 && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className="bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-lg p-6 max-w-sm mx-4">
+            <div className="flex items-center gap-2 mb-3">
+              <AlertCircle className="w-5 h-5 text-red-600 dark:text-red-400" />
+              <h3 className="text-white font-medium">Xóa {selectedIds.size} profile đã chọn?</h3>
+            </div>
+            <p className="text-sm text-bambu-gray mb-4">
+              Hành động này sẽ xóa vĩnh viễn {selectedIds.size} Local Profile đang chọn và không thể hoàn tác.
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" size="sm" onClick={() => setBulkDeleteConfirm(false)}>
+                Hủy
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                onClick={() => bulkDeleteMutation.mutate(Array.from(selectedIds))}
+                disabled={bulkDeleteMutation.isPending}
+              >
+                {bulkDeleteMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+                Xóa ({selectedIds.size})
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Delete Confirmation Modal */}
