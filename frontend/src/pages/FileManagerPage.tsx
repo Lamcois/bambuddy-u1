@@ -3348,6 +3348,32 @@ export function FileManagerPage() {
                         <span className="hidden sm:inline">{t('fileManager.preview.open')}</span>
                       </Button>
                     )}
+                    {previewSelection && settings?.use_slicer_api && isSliceableLibraryFile(previewSelection, true, preferredSlicer) && (
+                      <>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openSliceModal(previewSelection, 'bambu')}
+                          disabled={!canSlice()}
+                          title="Slice Bambu (A1)"
+                          className="border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10"
+                        >
+                          <Cog className="w-4 h-4 sm:mr-1" />
+                          <span className="hidden sm:inline">Slice Bambu</span>
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openSliceModal(previewSelection, 'snapmaker')}
+                          disabled={!canSlice()}
+                          title="Slice Snap (U1)"
+                          className="border-amber-500/40 text-amber-400 hover:bg-amber-500/10"
+                        >
+                          <Cog className="w-4 h-4 sm:mr-1" />
+                          <span className="hidden sm:inline">Slice Snap</span>
+                        </Button>
+                      </>
+                    )}
                     {/* Print used to disappear the moment a second sliced file was
                         selected. Selecting several is now how you say "same job,
                         different printers" (#671) — one queue item, whichever

@@ -560,7 +560,7 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
             ? /snapmaker|\bu1\b/i.test(name)
             : /bambu\s+lab\s+a1\b/i.test(name) && !/mini/i.test(name);
         for (const tier of tiers) {
-          const hit = (data.printer[tier] ?? []).find((p) => isMatch(p.name));
+          const hit = (data[tier]?.printer ?? []).find((p) => isMatch(p.name));
           if (hit) {
             picked = { source: tier, id: hit.id };
             break;
@@ -568,7 +568,7 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
         }
         if (!picked && preferredPrinterFamily === 'bambu') {
           for (const tier of tiers) {
-            const hit = (data.printer[tier] ?? []).find((p) => /bambu/i.test(p.name));
+            const hit = (data[tier]?.printer ?? []).find((p) => /bambu/i.test(p.name));
             if (hit) {
               picked = { source: tier, id: hit.id };
               break;
