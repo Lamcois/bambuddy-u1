@@ -239,13 +239,13 @@ function parseTransform3MF(transformStr: string | null): THREE.Matrix4 {
   // Where (m30, m31, m32) is the translation vector
   const values = transformStr.trim().split(/\s+/).map(parseFloat);
   if (values.length >= 12) {
-    // Three.js Matrix4.set takes row-major order arguments:
-    // set(n11, n12, n13, n14, n21, n22, n23, n24, n31, n32, n33, n34, n41, n42, n43, n44)
-    // 3MF row-major: m00, m01, m02, m10, m11, m12, m20, m21, m22, m30, m31, m32
+    // 3MF uses row-vector multiplication ([x, y, z, 1] * M), while Three.js
+    // Matrix4.applyMatrix4 uses column-vector multiplication (M * [x, y, z, 1]^T).
+    // Transpose the 3x3 linear block so rotations/scales apply in the right direction.
     matrix.set(
-      values[0], values[1], values[2], values[9],   // m00, m01, m02, tx
-      values[3], values[4], values[5], values[10],  // m10, m11, m12, ty
-      values[6], values[7], values[8], values[11],  // m20, m21, m22, tz
+      values[0], values[3], values[6], values[9],   // m00, m10, m20, tx
+      values[1], values[4], values[7], values[10],  // m01, m11, m21, ty
+      values[2], values[5], values[8], values[11],  // m02, m12, m22, tz
       0, 0, 0, 1
     );
   }
