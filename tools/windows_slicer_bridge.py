@@ -290,7 +290,7 @@ async def handle_slice(request: web.Request) -> web.Response:
         out_dir = tmp_dir / "out"
         out_dir.mkdir(exist_ok=True)
 
-        cmd = [str(exe), "--slice", plate or "0", "--outputdir", str(out_dir)]
+        cmd = [str(exe), "--slice", plate or "0", "--allow-newer-file", "--outputdir", str(out_dir)]
 
         settings_files: list[str] = []
         if printer_bytes:
@@ -313,16 +313,17 @@ async def handle_slice(request: web.Request) -> web.Response:
             cmd.extend(["--load-filaments", ";".join(fil_paths)])
 
         if arrange:
-            cmd.append("--arrange")
+            cmd.extend(["--arrange", "1"])
         if orient:
-            cmd.append("--orient")
+            cmd.extend(["--orient", "1"])
 
         want_3mf = export_type == "3mf" and not is_u1
         if want_3mf:
-            out_3mf = out_dir / "sliced.gcode.3mf"
-            cmd.extend(["--export-3mf", str(out_3mf)])
+            # Slicer CLI joins --outputdir + --export-3mf; an absolute Windows path causes exit -13.
+            cmd.extend(["--export-3mf", "sliced.gcode.3mf"])
 
         cmd.append(str(in_path))
+        print(f"[slice] start exe={exe.name} file={model_filename} plate={plate or '0'} export={export_type or 'gcode'}", flush=True)
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -331,10 +332,19 @@ async def handle_slice(request: web.Request) -> web.Response:
         )
         stdout, stderr = await proc.communicate()
         if proc.returncode != 0:
-            err_msg = (stderr or stdout or b"").decode("utf-8", errors="replace")[:500]
+            err_msg = (stderr or stdout or b"").decode("utf-8", errors="replace").strip()
+            result_json = out_dir / "result.json"
+            if not err_msg and result_json.exists():
+                try:
+                    rj = json.loads(result_json.read_text(encoding="utf-8", errors="replace"))
+                    err_msg = str(rj.get("error_string") or f"return_code={rj.get('return_code')}")
+                except Exception:
+                    pass
+            err_msg = (err_msg or f"exit code {proc.returncode}")[:500]
+            print(f"[slice] failed exe={exe.name} rc={proc.returncode} err={err_msg}", flush=True)
             if request_id:
                 PROGRESS_STORE[request_id] = {"status": "failed", "percent": 0, "stage": err_msg}
-            return web.json_response({"message": "Slicer CLI failed", "details": err_msg}, status=500)
+            return web.json_response({"message": f"Slicer CLI failed (code {proc.returncode}): {err_msg}", "details": err_msg}, status=500)
 
         out_file: Path | None = None
         if want_3mf and (out_dir / "sliced.gcode.3mf").exists():
