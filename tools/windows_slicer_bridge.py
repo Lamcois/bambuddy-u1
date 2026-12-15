@@ -42,35 +42,92 @@ def _detect_is_u1(printer_profile_raw: bytes | None, model_filename: str) -> boo
     return False
 
 
-def _scan_bundled_profiles() -> dict:
-    result: dict[str, list[dict]] = {"filament": [], "printer": [], "process": []}
+_PROFILE_CACHE: dict[str, dict[str, dict]] | None = None
+_BUNDLED_CACHE: dict[str, list[dict]] | None = None
+
+
+def _normalize_category(raw_cat: str) -> str | None:
+    low = raw_cat.lower()
+    if low in ("filament",):
+        return "filament"
+    if low in ("printer", "machine"):
+        return "printer"
+    if low in ("process", "print"):
+        return "process"
+    return None
+
+
+def _load_profile_index() -> tuple[dict[str, dict[str, dict]], dict[str, list[dict]]]:
+    global _PROFILE_CACHE, _BUNDLED_CACHE
+    if _PROFILE_CACHE is not None and _BUNDLED_CACHE is not None:
+        return _PROFILE_CACHE, _BUNDLED_CACHE
+
+    by_cat: dict[str, dict[str, dict]] = {"filament": {}, "printer": {}, "process": {}}
+    bundled: dict[str, list[dict]] = {"filament": [], "printer": [], "process": []}
+    seen_bundled: dict[str, set[str]] = {"filament": set(), "printer": set(), "process": set()}
+
     roots = [
-        ("bambu_studio", APPDATA / "BambuStudio" / "user"),
-        ("snapmaker_orca", APPDATA / "Snapmaker_Orca" / "user"),
+        Path(r"C:\Program Files\Bambu Studio\resources\profiles"),
+        APPDATA / "BambuStudio" / "system",
+        APPDATA / "BambuStudio" / "user",
+        Path(r"C:\Program Files\Snapmaker_Orca_U1\resources\profiles"),
+        APPDATA / "Snapmaker_Orca" / "system",
+        APPDATA / "Snapmaker_Orca" / "user",
     ]
-    for source_name, root in roots:
+    for root in roots:
         if not root.exists():
             continue
         for p in root.rglob("*.json"):
-            cat = p.parent.name.lower()
-            if cat == "machine":
-                cat = "printer"
-            if cat not in result:
+            cat = _normalize_category(p.parent.name)
+            if not cat:
                 continue
             try:
                 data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             except Exception:
                 continue
-            result[cat].append(
-                {
-                    "id": f"{source_name}:{p.stem}",
-                    "name": data.get("name") or p.stem,
-                    "type": cat,
-                    "source": source_name,
-                    "setting": data,
-                }
-            )
-    return result
+            if not isinstance(data, dict):
+                continue
+            name = str(data.get("name") or p.stem)
+            by_cat[cat][name] = data
+            if str(data.get("instantiation", "")).lower() == "true" and name not in seen_bundled[cat]:
+                seen_bundled[cat].add(name)
+                bundled[cat].append(
+                    {
+                        "name": name,
+                        "base_id": str(data.get("setting_id") or name),
+                    }
+                )
+
+    for cat in bundled:
+        bundled[cat].sort(key=lambda item: item["name"].lower())
+
+    _PROFILE_CACHE = by_cat
+    _BUNDLED_CACHE = bundled
+    return by_cat, bundled
+
+
+def _resolve_inherits(category: str, profile: dict) -> dict:
+    by_cat, _ = _load_profile_index()
+    cat = _normalize_category(category) or "process"
+    cat_map = by_cat.get(cat, {})
+
+    chain: list[dict] = []
+    cur: dict | None = profile
+    visited: set[str] = set()
+    for _ in range(20):
+        if not isinstance(cur, dict):
+            break
+        chain.append(cur)
+        parent_name = cur.get("inherits")
+        if not isinstance(parent_name, str) or not parent_name.strip() or parent_name in visited:
+            break
+        visited.add(parent_name)
+        cur = cat_map.get(parent_name)
+
+    merged: dict = {}
+    for item in reversed(chain):
+        merged.update(item)
+    return merged
 
 
 async def handle_health(_request: web.Request) -> web.Response:
@@ -86,7 +143,8 @@ async def handle_health(_request: web.Request) -> web.Response:
 
 
 async def handle_bundled_profiles(_request: web.Request) -> web.Response:
-    return web.json_response(_scan_bundled_profiles())
+    _, bundled = _load_profile_index()
+    return web.json_response(bundled)
 
 
 async def handle_resolve_profile(request: web.Request) -> web.Response:
@@ -94,13 +152,17 @@ async def handle_resolve_profile(request: web.Request) -> web.Response:
         body = await request.json()
     except Exception:
         return web.json_response({"error": "Invalid JSON"}, status=400)
-    raw = body.get("profile") or body.get("setting") or body
+    category = str(body.get("category") or "process") if isinstance(body, dict) else "process"
+    raw = body.get("profile") or body.get("setting") or body if isinstance(body, dict) else {}
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except Exception:
             raw = {}
-    return web.json_response({"values": raw if isinstance(raw, dict) else {}})
+    if not isinstance(raw, dict):
+        raw = {}
+    merged = _resolve_inherits(category, raw)
+    return web.json_response({"profile": merged})
 
 
 async def handle_progress(request: web.Request) -> web.Response:
