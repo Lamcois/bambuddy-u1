@@ -1,4 +1,6 @@
-import { Cloud, CloudOff, Cog, Loader2, RefreshCw, X } from 'lucide-react';
+import { Box, Cloud, CloudOff, Cog, Eye, Loader2, RefreshCw, X } from 'lucide-react';
+import { ModelViewer } from './ModelViewer';
+import { GcodeToolpathViewer } from './GcodeToolpathViewer';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -273,6 +275,18 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
   // them — these act on the geometry, whichever config drives the slice.
   const [autoOrient, setAutoOrient] = useState(false);
   const [autoArrange, setAutoArrange] = useState(defaultAutoArrange);
+
+  const [show3dPane, setShow3dPane] = useState(true);
+  const [previewTab, setPreviewTab] = useState<'prepare' | 'gcode'>('prepare');
+  const [activeJobId, setActiveJobId] = useState<number | null>(null);
+  const [activeJobProgress, setActiveJobProgress] = useState<SliceJobProgress | null>(null);
+  const [slicedResult, setSlicedResult] = useState<{
+    libraryFileId?: number;
+    archiveId?: number;
+    filename?: string;
+    printTimeSeconds?: number;
+    filamentUsedG?: number;
+  } | null>(null);
 
   // #2622: process settings the designer changed away from the stock preset,
   // carried onto the picked process profile so a cross-printer re-slice keeps
@@ -666,13 +680,85 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
     },
     onSuccess: (enqueue) => {
       trackJob(enqueue.job_id, source.kind, source.filename);
-      onClose();
+      setActiveJobId(enqueue.job_id);
+      setActiveJobProgress(null);
+      setSlicedResult(null);
+      setShow3dPane(true);
+      setPreviewTab('gcode');
     },
     onError: (err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(msg);
     },
   });
+
+  useEffect(() => {
+    if (activeJobId == null) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const job = await api.getSliceJob(activeJobId);
+        if (cancelled) return;
+        setActiveJobProgress(job.progress ?? null);
+        if (job.status === 'completed') {
+          const res = (job.result ?? {}) as Record<string, unknown>;
+          setSlicedResult({
+            libraryFileId: typeof res.library_file_id === 'number' ? res.library_file_id : undefined,
+            archiveId: typeof res.archive_id === 'number' ? res.archive_id : undefined,
+            filename: typeof res.name === 'string' ? res.name : undefined,
+            printTimeSeconds: typeof res.print_time_seconds === 'number' ? res.print_time_seconds : undefined,
+            filamentUsedG: typeof res.filament_used_g === 'number' ? res.filament_used_g : undefined,
+          });
+          setActiveJobId(null);
+          queryClient.invalidateQueries({ queryKey: ['library-files'] });
+          queryClient.invalidateQueries({ queryKey: ['archives'] });
+        } else if (job.status === 'failed') {
+          setErrorMessage(job.error_detail || 'Slice failed');
+          setActiveJobId(null);
+        }
+      } catch {
+        // Keep polling while job may still be running
+      }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeJobId, queryClient]);
+
+  const previewBuildVolume = useMemo(() => {
+    const name = selectedPrinterName || '';
+    if (/snapmaker|\bu1\b/i.test(name)) return { x: 270, y: 270, z: 270 };
+    return { x: 256, y: 256, z: 256 };
+  }, [selectedPrinterName]);
+
+  const sourceModelUrl = useMemo(
+    () =>
+      source.kind === 'libraryFile'
+        ? api.getLibraryFileDownloadUrl(source.id)
+        : api.getSource3mfDownloadUrl(source.id),
+    [source.kind, source.id],
+  );
+
+  const sourceFileType = useMemo(() => {
+    const lower = source.filename.toLowerCase();
+    if (lower.endsWith('.stl')) return 'stl';
+    if (lower.endsWith('.step') || lower.endsWith('.stp')) return 'step';
+    return '3mf';
+  }, [source.filename]);
+
+  const slicedGcodeUrl = useMemo(() => {
+    if (!slicedResult) return null;
+    if (slicedResult.libraryFileId) {
+      return api.getLibraryFileGcodeUrl(slicedResult.libraryFileId);
+    }
+    if (slicedResult.archiveId) {
+      return api.getArchiveGcode(slicedResult.archiveId);
+    }
+    return null;
+  }, [slicedResult]);
 
   // Body builder shared by the single-plate and slice-all paths. ``plate``
   // is the 1-indexed plate number to slice, or ``null`` for STL / single-
@@ -766,7 +852,11 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
       }}
     >
       <div
-        className="w-full max-w-xl lg:max-w-5xl xl:max-w-7xl 2xl:max-w-[96rem] max-h-[85vh] flex flex-col rounded-lg bg-bambu-dark-secondary border border-bambu-dark-tertiary/60"
+        className={`w-full ${
+          show3dPane
+            ? 'max-w-[96vw] xl:max-w-[1680px] h-[90vh]'
+            : 'max-w-xl lg:max-w-5xl xl:max-w-7xl 2xl:max-w-[96rem] max-h-[85vh]'
+        } flex flex-col rounded-lg bg-bambu-dark-secondary border border-bambu-dark-tertiary/60`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -783,18 +873,34 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
                 : ''}
             </p>
           </div>
-          <button
-            onClick={onClose}
-            disabled={isEnqueuing}
-            className="flex-shrink-0 text-bambu-gray hover:text-white transition-colors disabled:opacity-50"
-            aria-label={t('common.close')}
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShow3dPane((v) => !v)}
+              className={`px-2.5 py-1 rounded-md border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                show3dPane
+                  ? 'border-bambu-green/50 bg-bambu-green/15 text-bambu-green'
+                  : 'border-bambu-dark-tertiary bg-bambu-dark text-bambu-gray hover:text-white'
+              }`}
+              title="Bật / tắt khung xem 3D & đường chạy đầu in"
+            >
+              <Box className="w-3.5 h-3.5" />
+              {show3dPane ? 'Ẩn 3D' : 'Hiện 3D'}
+            </button>
+            <button
+              onClick={onClose}
+              disabled={isEnqueuing}
+              className="flex-shrink-0 text-bambu-gray hover:text-white transition-colors disabled:opacity-50"
+              aria-label={t('common.close')}
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+        <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-4">
           {/* Preset listing loader — printer/process dropdowns can't render
               without it. Plate query reuses the same spinner since it's
               also blocking. */}
@@ -1215,6 +1321,87 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false, prefer
               {errorMessage}
             </div>
           )}
+        </div>
+
+        {show3dPane && (
+          <div className="w-full lg:w-[46%] xl:w-[48%] shrink-0 border-t lg:border-t-0 lg:border-l border-bambu-dark-tertiary/40 flex flex-col bg-bambu-dark/60 min-h-[340px]">
+            <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-bambu-dark-tertiary/40 bg-bambu-dark">
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPreviewTab('prepare')}
+                  className={`px-2.5 py-1 rounded text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                    previewTab === 'prepare'
+                      ? 'bg-bambu-dark-tertiary text-white'
+                      : 'text-bambu-gray hover:text-white'
+                  }`}
+                >
+                  <Box className="w-3.5 h-3.5" />
+                  Prepare (3D)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewTab('gcode')}
+                  className={`px-2.5 py-1 rounded text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                    previewTab === 'gcode'
+                      ? 'bg-bambu-green/20 text-bambu-green'
+                      : 'text-bambu-gray hover:text-white'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Preview (G-code)
+                </button>
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-bambu-gray">
+                {slicedResult && (
+                  <span className="text-bambu-green font-medium">
+                    {slicedResult.printTimeSeconds ? formatElapsed(slicedResult.printTimeSeconds) : ''}
+                    {slicedResult.filamentUsedG ? ` • ${slicedResult.filamentUsedG.toFixed(1)}g` : ''}
+                  </span>
+                )}
+                <span className="px-1.5 py-0.5 rounded bg-bambu-dark-tertiary text-white/80">
+                  {previewBuildVolume.x}×{previewBuildVolume.y} mm
+                </span>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 relative">
+              {previewTab === 'prepare' ? (
+                <ModelViewer
+                  url={sourceModelUrl}
+                  fileType={sourceFileType}
+                  buildVolume={previewBuildVolume}
+                  selectedPlateId={selectedPlate}
+                  className="w-full h-full"
+                />
+              ) : activeJobId != null ? (
+                <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-bambu-gray p-4 text-center">
+                  <Loader2 className="w-8 h-8 animate-spin text-bambu-green" />
+                  <div className="text-sm text-white font-medium">
+                    {activeJobProgress?.stage || 'Đang slice mô hình...'}
+                    {typeof activeJobProgress?.total_percent === 'number' && activeJobProgress.total_percent > 0
+                      ? ` (${Math.round(activeJobProgress.total_percent)}%)`
+                      : ''}
+                  </div>
+                  <div className="text-xs text-bambu-gray">
+                    Xong sẽ tự hiển thị mô phỏng 3D đường chạy đầu in tại đây
+                  </div>
+                </div>
+              ) : slicedGcodeUrl ? (
+                <GcodeToolpathViewer
+                  gcodeUrl={slicedGcodeUrl}
+                  buildVolume={previewBuildVolume}
+                  className="w-full h-full"
+                />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-bambu-gray p-4 text-center text-xs">
+                  <Eye className="w-7 h-7 opacity-40" />
+                  <span>Bấm nút <strong className="text-white">Slice</strong> ở góc dưới để tạo & xem mô phỏng 3D đường chạy đầu in</span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
         </div>
 
         {/* Footer */}
