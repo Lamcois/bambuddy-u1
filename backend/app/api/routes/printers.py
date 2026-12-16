@@ -1213,7 +1213,25 @@ async def get_printer_cover(
     if not printer:
         raise HTTPException(404, "Printer not found")
     if getattr(printer, "connection_type", "bambu") == "moonraker":
-        raise HTTPException(404, "Cover image not available for Moonraker printers")
+        state = printer_manager.get_status(printer_id)
+        mr_client = printer_manager.get_moonraker_client(printer_id)
+        if not state or not mr_client or not state.gcode_file:
+            raise HTTPException(404, "No active Moonraker print")
+        view_key = view or "default"
+        cache_key = (state.gcode_file, view_key)
+        if printer_id in _cover_cache and cache_key in _cover_cache[printer_id]:
+            cached = _cover_cache[printer_id][cache_key]
+            mtype = "image/jpeg" if cached.startswith(b"\xff\xd8") else "image/png"
+            return Response(content=cached, media_type=mtype)
+        if printer_id in _cover_404_cache and cache_key in _cover_404_cache[printer_id]:
+            raise HTTPException(404, f"No cover available for '{state.gcode_file}' (cached)")
+        thumb = await mr_client.get_thumbnail_bytes(state.gcode_file)
+        if thumb is None:
+            _cover_404_cache.setdefault(printer_id, set()).add(cache_key)
+            raise HTTPException(404, f"No Moonraker thumbnail available for '{state.gcode_file}'")
+        img_bytes, media_type = thumb
+        _cover_cache.setdefault(printer_id, {})[cache_key] = img_bytes
+        return Response(content=img_bytes, media_type=media_type)
 
     state = printer_manager.get_status(printer_id)
     if not state:

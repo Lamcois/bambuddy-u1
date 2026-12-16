@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 import aiohttp
@@ -107,6 +107,7 @@ class MoonrakerClient:
         self._last_emitted_sig: tuple | None = None
         self._meta_filename: str | None = None
         self._meta_estimated_time: float | None = None
+        self._meta_thumbnail_path: str | None = None
         self._meta_task: asyncio.Task | None = None
 
     @property
@@ -228,6 +229,7 @@ class MoonrakerClient:
             if self.state.state in ("RUNNING", "PAUSE") and filename != self._meta_filename:
                 self._meta_filename = filename
                 self._meta_estimated_time = None
+                self._meta_thumbnail_path = None
                 if self._meta_task and not self._meta_task.done():
                     self._meta_task.cancel()
                 try:
@@ -240,6 +242,7 @@ class MoonrakerClient:
             self.state.subtask_name = None
             self._meta_filename = None
             self._meta_estimated_time = None
+            self._meta_thumbnail_path = None
 
         raw_prog = ds.get("progress")
         if raw_prog is None:
@@ -252,25 +255,36 @@ class MoonrakerClient:
             self.state.total_layers = int(info.get("total_layer") or 0)
 
         print_dur = float(ps.get("print_duration") or 0.0)
+        prog_frac: float | None = None
+        if raw_prog is not None:
+            try:
+                prog_frac = min(1.0, max(0.0, float(raw_prog)))
+            except (TypeError, ValueError):
+                prog_frac = None
+
         if self.state.state == "FINISH":
             self.state.progress = 100.0
             self.state.remaining_time = 0
-        elif self.state.state in ("RUNNING", "PAUSE") and self._meta_estimated_time and self._meta_estimated_time > 0:
-            est_time = self._meta_estimated_time
-            time_frac = min(0.999, max(0.0, print_dur / est_time))
-            self.state.progress = round(time_frac * 100.0, 1)
-            self.state.remaining_time = int(round(max(0.0, est_time - print_dur) / 60.0))
         else:
-            if raw_prog is not None:
-                try:
-                    self.state.progress = round(float(raw_prog) * 100.0, 1)
-                except (TypeError, ValueError):
-                    pass
-            prog_frac = float(raw_prog or 0.0) if raw_prog is not None else 0.0
-            if self.state.state in ("RUNNING", "PAUSE") and 0.01 < prog_frac < 1.0 and print_dur > 5.0:
-                est_total = print_dur / prog_frac
-                rem_sec = max(0.0, est_total - print_dur)
-                self.state.remaining_time = int(round(rem_sec / 60.0))
+            # Ưu tiên % trực tiếp từ Klipper (`display_status.progress` từ M73 P,
+            # fallback `virtual_sdcard.progress`) để khớp đúng màn hình Snapmaker U1.
+            if prog_frac is not None:
+                self.state.progress = round(prog_frac * 100.0, 1)
+
+            if self.state.state in ("RUNNING", "PAUSE"):
+                if self._meta_estimated_time and self._meta_estimated_time > 0 and prog_frac is not None:
+                    # Khớp M73 R trên màn hình U1: thời gian còn lại = estimated_time * (1 - progress)
+                    rem_sec = max(0.0, self._meta_estimated_time * (1.0 - prog_frac))
+                    self.state.remaining_time = int(round(rem_sec / 60.0))
+                elif prog_frac is not None and 0.01 < prog_frac < 1.0 and print_dur > 5.0:
+                    est_total = print_dur / prog_frac
+                    rem_sec = max(0.0, est_total - print_dur)
+                    self.state.remaining_time = int(round(rem_sec / 60.0))
+                elif self._meta_estimated_time and self._meta_estimated_time > 0:
+                    rem_sec = max(0.0, self._meta_estimated_time - print_dur)
+                    self.state.remaining_time = int(round(rem_sec / 60.0))
+                else:
+                    self.state.remaining_time = 0
             else:
                 self.state.remaining_time = 0
 
@@ -366,6 +380,30 @@ class MoonrakerClient:
         }
         self._emit(force=force_emit)
 
+    @staticmethod
+    def _pick_best_thumbnail_path(filename: str, thumbnails: list | None) -> str | None:
+        if not isinstance(thumbnails, list) or not thumbnails:
+            return None
+        candidates: list[tuple[int, int, str]] = []
+        for item in thumbnails:
+            if not isinstance(item, dict):
+                continue
+            rel = str(item.get("relative_path") or "").strip().lstrip("/")
+            if not rel:
+                continue
+            w = int(item.get("width") or 0)
+            h = int(item.get("height") or 0)
+            sz = int(item.get("size") or 0)
+            candidates.append((w * h, sz, rel))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        best_rel = candidates[0][2]
+        parent = str(PurePosixPath(filename).parent)
+        if parent and parent != "." and not best_rel.startswith(f"{parent}/"):
+            return f"{parent}/{best_rel}"
+        return best_rel
+
     async def _fetch_file_metadata(self, filename: str) -> None:
         try:
             session = await self._ensure_session()
@@ -378,8 +416,13 @@ class MoonrakerClient:
                     return
                 data = await resp.json()
                 result = data.get("result") or {}
+                if self._meta_filename != filename:
+                    return
+                thumb_path = self._pick_best_thumbnail_path(filename, result.get("thumbnails"))
+                if thumb_path:
+                    self._meta_thumbnail_path = thumb_path
                 est = result.get("estimated_time")
-                if est is not None and self._meta_filename == filename:
+                if est is not None:
                     est_f = float(est)
                     if est_f > 0:
                         self._meta_estimated_time = est_f
@@ -388,6 +431,50 @@ class MoonrakerClient:
             raise
         except Exception as exc:
             logger.debug("Moonraker metadata fetch failed for %s: %s", filename, exc)
+
+    async def get_thumbnail_bytes(self, filename: str) -> tuple[bytes, str] | None:
+        """Fetch the largest Moonraker G-code thumbnail image for ``filename``."""
+        try:
+            session = await self._ensure_session()
+            thumb_rel = self._meta_thumbnail_path if filename == self._meta_filename else None
+            if not thumb_rel:
+                encoded = quote(filename, safe="/")
+                async with session.get(
+                    f"{self.base_url}/server/files/metadata?filename={encoded}",
+                    headers=self._headers(),
+                ) as meta_resp:
+                    if meta_resp.status != 200:
+                        return None
+                    meta_data = await meta_resp.json()
+                    result = meta_data.get("result") or {}
+                    thumb_rel = self._pick_best_thumbnail_path(filename, result.get("thumbnails"))
+                    if thumb_rel and filename == self._meta_filename:
+                        self._meta_thumbnail_path = thumb_rel
+            if not thumb_rel:
+                return None
+
+            encoded_thumb = quote(thumb_rel, safe="/")
+            async with session.get(
+                f"{self.base_url}/server/files/gcodes/{encoded_thumb}",
+                headers=self._headers(),
+            ) as img_resp:
+                if img_resp.status != 200:
+                    return None
+                raw = await img_resp.read()
+                if not raw:
+                    return None
+                ctype = (img_resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if not ctype.startswith("image/"):
+                    if raw.startswith(b"\xff\xd8"):
+                        ctype = "image/jpeg"
+                    elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+                        ctype = "image/webp"
+                    else:
+                        ctype = "image/png"
+                return raw, ctype
+        except Exception as exc:
+            logger.debug("Moonraker thumbnail fetch failed for %s: %s", filename, exc)
+            return None
 
     async def _query_initial_status(self, session: aiohttp.ClientSession) -> None:
         url = f"{self.base_url}/printer/objects/query?{_QUERY_QS}"
