@@ -105,6 +105,9 @@ class MoonrakerClient:
         self._cached_stream_ts: float = 0.0
         self._last_emit_ts: float = 0.0
         self._last_emitted_sig: tuple | None = None
+        self._meta_filename: str | None = None
+        self._meta_estimated_time: float | None = None
+        self._meta_task: asyncio.Task | None = None
 
     @property
     def base_url(self) -> str:
@@ -140,6 +143,9 @@ class MoonrakerClient:
             except asyncio.CancelledError:
                 pass
         self._task = None
+        if self._meta_task and not self._meta_task.done():
+            self._meta_task.cancel()
+        self._meta_task = None
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -157,6 +163,7 @@ class MoonrakerClient:
             self.state.state,
             self.state.current_print,
             round(self.state.progress or 0.0, 1),
+            self.state.remaining_time,
             self.state.layer_num,
             self.state.total_layers,
             self.state.active_extruder,
@@ -218,19 +225,25 @@ class MoonrakerClient:
             self.state.gcode_file = filename
             self.state.current_print = Path(filename).stem
             self.state.subtask_name = self.state.current_print
+            if self.state.state in ("RUNNING", "PAUSE") and filename != self._meta_filename:
+                self._meta_filename = filename
+                self._meta_estimated_time = None
+                if self._meta_task and not self._meta_task.done():
+                    self._meta_task.cancel()
+                try:
+                    self._meta_task = asyncio.create_task(self._fetch_file_metadata(filename))
+                except RuntimeError:
+                    pass
         elif self.state.state == "IDLE":
             self.state.gcode_file = None
             self.state.current_print = None
             self.state.subtask_name = None
+            self._meta_filename = None
+            self._meta_estimated_time = None
 
         raw_prog = ds.get("progress")
         if raw_prog is None:
             raw_prog = vsd.get("progress")
-        if raw_prog is not None:
-            try:
-                self.state.progress = round(float(raw_prog) * 100.0, 1)
-            except (TypeError, ValueError):
-                pass
 
         info = ps.get("info") if isinstance(ps.get("info"), dict) else {}
         if info.get("current_layer") is not None:
@@ -239,13 +252,27 @@ class MoonrakerClient:
             self.state.total_layers = int(info.get("total_layer") or 0)
 
         print_dur = float(ps.get("print_duration") or 0.0)
-        prog_frac = float(raw_prog or 0.0) if raw_prog is not None else 0.0
-        if self.state.state in ("RUNNING", "PAUSE") and 0.01 < prog_frac < 1.0 and print_dur > 5.0:
-            est_total = print_dur / prog_frac
-            rem_sec = max(0.0, est_total - print_dur)
-            self.state.remaining_time = int(round(rem_sec / 60.0))
-        else:
+        if self.state.state == "FINISH":
+            self.state.progress = 100.0
             self.state.remaining_time = 0
+        elif self.state.state in ("RUNNING", "PAUSE") and self._meta_estimated_time and self._meta_estimated_time > 0:
+            est_time = self._meta_estimated_time
+            time_frac = min(0.999, max(0.0, print_dur / est_time))
+            self.state.progress = round(time_frac * 100.0, 1)
+            self.state.remaining_time = int(round(max(0.0, est_time - print_dur) / 60.0))
+        else:
+            if raw_prog is not None:
+                try:
+                    self.state.progress = round(float(raw_prog) * 100.0, 1)
+                except (TypeError, ValueError):
+                    pass
+            prog_frac = float(raw_prog or 0.0) if raw_prog is not None else 0.0
+            if self.state.state in ("RUNNING", "PAUSE") and 0.01 < prog_frac < 1.0 and print_dur > 5.0:
+                est_total = print_dur / prog_frac
+                rem_sec = max(0.0, est_total - print_dur)
+                self.state.remaining_time = int(round(rem_sec / 60.0))
+            else:
+                self.state.remaining_time = 0
 
         active_ext = extruders[active_idx] if active_idx < len(extruders) else {}
         nozzle_temp = float(active_ext.get("temperature") or 0.0)
@@ -338,6 +365,29 @@ class MoonrakerClient:
             },
         }
         self._emit(force=force_emit)
+
+    async def _fetch_file_metadata(self, filename: str) -> None:
+        try:
+            session = await self._ensure_session()
+            encoded = quote(filename, safe="/")
+            async with session.get(
+                f"{self.base_url}/server/files/metadata?filename={encoded}",
+                headers=self._headers(),
+            ) as resp:
+                if resp.status != 200:
+                    return
+                data = await resp.json()
+                result = data.get("result") or {}
+                est = result.get("estimated_time")
+                if est is not None and self._meta_filename == filename:
+                    est_f = float(est)
+                    if est_f > 0:
+                        self._meta_estimated_time = est_f
+                        self._apply_status_objects({}, force_emit=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Moonraker metadata fetch failed for %s: %s", filename, exc)
 
     async def _query_initial_status(self, session: aiohttp.ClientSession) -> None:
         url = f"{self.base_url}/printer/objects/query?{_QUERY_QS}"
