@@ -33,7 +33,6 @@ export function MoonrakerScreenViewer({
   const blobUrlRef = useRef<string | null>(null);
   const pointerDownRef = useRef<boolean>(false);
   const frameTimesRef = useRef<number[]>([]);
-  const [reconnectTick, setReconnectTick] = useState(0);
 
   const forceReconnect = () => {
     abortRef.current?.abort();
@@ -41,11 +40,7 @@ export function MoonrakerScreenViewer({
     inFlightRef.current = false;
     etagRef.current = null;
     setError(null);
-    if (pollRef.current) {
-      pollRef.current();
-    } else {
-      setReconnectTick((n) => n + 1);
-    }
+    pollRef.current?.();
   };
 
   useEffect(() => {
@@ -53,17 +48,13 @@ export function MoonrakerScreenViewer({
       const visible = document.visibilityState === 'visible';
       setDocVisible(visible);
       if (visible) {
-        abortRef.current?.abort();
-        inFlightRef.current = false;
         etagRef.current = null;
-        setReconnectTick((n) => n + 1);
+        pollRef.current?.();
       }
     };
     const onOnlineOrFocus = () => {
-      abortRef.current?.abort();
-      inFlightRef.current = false;
       etagRef.current = null;
-      setReconnectTick((n) => n + 1);
+      pollRef.current?.();
     };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('online', onOnlineOrFocus);
@@ -113,7 +104,11 @@ export function MoonrakerScreenViewer({
       inFlightRef.current = true;
       const controller = new AbortController();
       abortRef.current = controller;
-      const timeoutId = window.setTimeout(() => controller.abort(), 4000);
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 10000);
       try {
         const headers: Record<string, string> = {};
         const token = getAuthToken();
@@ -151,12 +146,14 @@ export function MoonrakerScreenViewer({
         frameTimesRef.current.push(now);
         frameTimesRef.current = frameTimesRef.current.filter((t) => now - t <= 1000);
         setFps(frameTimesRef.current.length);
-      } catch {
-        if (!cancelled) {
-          etagRef.current = null;
-          setFps(0);
-          setError('Mất kết nối — bấm để kết nối lại');
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof DOMException && err.name === 'AbortError' && !timedOut) {
+          return;
         }
+        etagRef.current = null;
+        setFps(0);
+        setError('Mất kết nối — bấm để kết nối lại');
       } finally {
         window.clearTimeout(timeoutId);
         if (abortRef.current === controller) {
@@ -179,7 +176,7 @@ export function MoonrakerScreenViewer({
       abortRef.current = null;
       inFlightRef.current = false;
     };
-  }, [active, inViewport, docVisible, printerId, reconnectTick]);
+  }, [active, inViewport, docVisible, printerId]);
 
   const sendTouch = (action: 'down' | 'move' | 'up', clientX: number, clientY: number) => {
     const img = imgRef.current;
@@ -201,7 +198,7 @@ export function MoonrakerScreenViewer({
     <div
       ref={containerRef}
       onClick={() => {
-        if (error !== null || fps === 0) {
+        if (error !== null) {
           forceReconnect();
         }
       }}
@@ -215,7 +212,7 @@ export function MoonrakerScreenViewer({
           draggable={false}
           className="w-full h-full object-contain touch-none cursor-pointer"
           onPointerDown={(e) => {
-            if (error !== null || fps === 0) {
+            if (error !== null) {
               forceReconnect();
               return;
             }
