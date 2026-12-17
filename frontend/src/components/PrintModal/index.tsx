@@ -42,6 +42,50 @@ import type {
 import { DEFAULT_PRINT_OPTIONS, DEFAULT_SCHEDULE_OPTIONS } from './types';
 import { NumberInput } from '../NumberInput';
 
+const PRINT_OPTIONS_STORAGE_KEY = 'bambuddy_print_options_by_printer_v1';
+
+type PersistedPrintOptionKeys = Pick<
+  PrintOptions,
+  | 'bed_levelling'
+  | 'flow_cali'
+  | 'vibration_cali'
+  | 'layer_inspect'
+  | 'timelapse'
+  | 'nozzle_offset_cali'
+  | 'confirm_outcome'
+>;
+
+function loadSavedPrintOptions(printerId: number): Partial<PersistedPrintOptionKeys> | null {
+  try {
+    const raw = localStorage.getItem(PRINT_OPTIONS_STORAGE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, Partial<PersistedPrintOptionKeys>>;
+    const entry = map?.[String(printerId)];
+    return entry && typeof entry === 'object' ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePrintOptionsForPrinter(printerId: number, opts: PrintOptions): void {
+  try {
+    const raw = localStorage.getItem(PRINT_OPTIONS_STORAGE_KEY);
+    const map: Record<string, PersistedPrintOptionKeys> = raw ? JSON.parse(raw) : {};
+    map[String(printerId)] = {
+      bed_levelling: opts.bed_levelling,
+      flow_cali: opts.flow_cali,
+      vibration_cali: opts.vibration_cali,
+      layer_inspect: opts.layer_inspect,
+      timelapse: opts.timelapse,
+      nozzle_offset_cali: opts.nozzle_offset_cali,
+      confirm_outcome: opts.confirm_outcome,
+    };
+    localStorage.setItem(PRINT_OPTIONS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota or serialization failures
+  }
+}
+
 /** Same filament: type ignoring case, colour as RRGGBB ignoring `#`, case and alpha. */
 function isSameFilament(a: { type: string; color: string }, b: { type: string; color: string }): boolean {
   const hex = (c: string) => (c || '').replace('#', '').toLowerCase().slice(0, 6);
@@ -315,23 +359,30 @@ export function PrintModal({
     queryFn: api.getSettings,
   });
 
-  // Sync print option defaults from settings once available
-  const printDefaultsApplied = useRef(false);
+  // Sync print option defaults from settings + last-used per-printer options
   useEffect(() => {
-    if (!settings || printDefaultsApplied.current || mode === 'edit-queue-item') return;
-    printDefaultsApplied.current = true;
-    setPrintOptions({
-      bed_levelling: settings.default_bed_levelling ?? DEFAULT_PRINT_OPTIONS.bed_levelling,
-      flow_cali: settings.default_flow_cali ?? DEFAULT_PRINT_OPTIONS.flow_cali,
-      vibration_cali: settings.default_vibration_cali ?? DEFAULT_PRINT_OPTIONS.vibration_cali,
-      layer_inspect: settings.default_layer_inspect ?? DEFAULT_PRINT_OPTIONS.layer_inspect,
-      timelapse: settings.default_timelapse ?? DEFAULT_PRINT_OPTIONS.timelapse,
-      nozzle_offset_cali: settings.default_nozzle_offset_cali ?? DEFAULT_PRINT_OPTIONS.nozzle_offset_cali,
-      confirm_outcome: settings.default_confirm_outcome ?? DEFAULT_PRINT_OPTIONS.confirm_outcome,
+    if (mode === 'edit-queue-item') return;
+    if (!settings && effectivePrinterId == null) return;
+    const base: PrintOptions = {
+      bed_levelling: settings?.default_bed_levelling ?? DEFAULT_PRINT_OPTIONS.bed_levelling,
+      flow_cali: settings?.default_flow_cali ?? DEFAULT_PRINT_OPTIONS.flow_cali,
+      vibration_cali: settings?.default_vibration_cali ?? DEFAULT_PRINT_OPTIONS.vibration_cali,
+      layer_inspect: settings?.default_layer_inspect ?? DEFAULT_PRINT_OPTIONS.layer_inspect,
+      timelapse: settings?.default_timelapse ?? DEFAULT_PRINT_OPTIONS.timelapse,
+      nozzle_offset_cali: settings?.default_nozzle_offset_cali ?? DEFAULT_PRINT_OPTIONS.nozzle_offset_cali,
+      confirm_outcome: settings?.default_confirm_outcome ?? DEFAULT_PRINT_OPTIONS.confirm_outcome,
       preheat_override: DEFAULT_PRINT_OPTIONS.preheat_override,
       preheat_chamber_target_override: DEFAULT_PRINT_OPTIONS.preheat_chamber_target_override,
-    });
-  }, [settings, mode]);
+    };
+    const saved = effectivePrinterId != null ? loadSavedPrintOptions(effectivePrinterId) : null;
+    setPrintOptions(saved ? { ...base, ...saved } : base);
+  }, [settings, effectivePrinterId, mode]);
+
+  // Track whether user manually picked ASAP / Queue / Schedule for the current printer
+  const userPickedScheduleTypeRef = useRef(false);
+  useEffect(() => {
+    userPickedScheduleTypeRef.current = false;
+  }, [effectivePrinterId]);
 
   // Sync stagger defaults from settings once available
   const staggerDefaultsApplied = useRef(false);
@@ -574,6 +625,20 @@ export function PrintModal({
     queryFn: () => api.getPrinterStatus(effectivePrinterId!),
     enabled: !!effectivePrinterId,
   });
+
+  // Auto-select Queue (append to end, auto-start) when printer is busy, or ASAP when idle
+  useEffect(() => {
+    if (mode === 'edit-queue-item' || userPickedScheduleTypeRef.current || !printerStatus) return;
+    const targetType: ScheduleType = isPrinterCurrentlyDispatchable(printerStatus) ? 'asap' : 'queue';
+    setScheduleOptions((prev) => {
+      if (prev.scheduleType === targetType) return prev;
+      return {
+        ...prev,
+        scheduleType: targetType,
+        requireManualStart: targetType === 'queue' ? false : prev.requireManualStart,
+      };
+    });
+  }, [printerStatus, effectivePrinterId, mode]);
 
   // Single-printer flow: gate prefer_lowest on this printer's backup state.
   // Multi-printer flow gates per-printer inside the hook (different printers
@@ -1248,6 +1313,13 @@ export function PrintModal({
         // The server still creates a plain batch when quantity > 1, so the
         // queue grouping survives even when the order layer doesn't.
         autoBatchId = null;
+      }
+    }
+
+    // Persist chosen print options per printer for future prints
+    if (mode !== 'edit-queue-item') {
+      for (const pid of selectedPrinters) {
+        savePrintOptionsForPrinter(pid, printOptions);
       }
     }
 
@@ -1939,7 +2011,12 @@ export function PrintModal({
             {(mode === 'create' || effectivePrinterCount > 0 || (assignmentMode === 'model' && targetModel)) && (
               <PrintOptionsPanel
                 options={printOptions}
-                onChange={setPrintOptions}
+                onChange={(next) => {
+                  setPrintOptions(next);
+                  if (mode !== 'edit-queue-item' && effectivePrinterId != null) {
+                    savePrintOptionsForPrinter(effectivePrinterId, next);
+                  }
+                }}
                 defaultExpanded={!!initialSelectedPrinterIds?.length}
                 showDualNozzleOptions={showDualNozzleOptions}
               />
@@ -1991,7 +2068,12 @@ export function PrintModal({
             {/* Schedule options */}
             <ScheduleOptionsPanel
               options={scheduleOptions}
-              onChange={setScheduleOptions}
+              onChange={(next) => {
+                if (next.scheduleType !== scheduleOptions.scheduleType) {
+                  userPickedScheduleTypeRef.current = true;
+                }
+                setScheduleOptions(next);
+              }}
               dateFormat={settings?.date_format || 'system'}
               timeFormat={settings?.time_format || 'system'}
               canControlPrinter={hasPermission('printers:control')}
