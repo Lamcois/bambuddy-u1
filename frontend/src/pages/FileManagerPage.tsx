@@ -55,6 +55,7 @@ import {
   Combine,
   Columns,
   ChevronRight as ChevronRightIcon,
+  Palette,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -86,6 +87,7 @@ import { usePageFileDrop } from '../hooks/usePageFileDrop';
 import { useAuth } from '../contexts/AuthContext';
 import { formatDuration, parseUTCDate, formatDate } from '../utils/date';
 import { formatFileSize } from '../utils/file';
+import { getColorName } from '../utils/colors';
 import { assignableProjects } from '../utils/projectTree';
 import { openInSlicer, resolveDesktopSlicer, type SlicerType } from '../utils/slicer';
 import { isSlicedLibraryFile, isSliceableLibraryFile } from '../utils/libraryFiles';
@@ -2548,7 +2550,32 @@ export function FileManagerPage() {
   // Delete pointing at rows that are no longer anywhere on screen (#3020).
   useEffect(() => {
     setSelectedFiles([]);
+    setShowAllFolderColors(false);
   }, [selectedFolderId]);
+  const [showAllFolderColors, setShowAllFolderColors] = useState(false);
+
+  const folderFilamentColors = useMemo(() => {
+    if (selectedFolderId === null) return [];
+    const counts = new Map<string, number>();
+    for (const f of filteredAndSortedFiles) {
+      const colors = f.filament_colors ?? [];
+      if (colors.length === 0) continue;
+      for (const raw of colors) {
+        const cleaned = raw.trim().replace(/^#/, '').slice(0, 6).toUpperCase();
+        if (!/^[0-9A-F]{6}$/.test(cleaned)) continue;
+        const hex = `#${cleaned}`;
+        counts.set(hex, (counts.get(hex) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([hex, count]) => ({
+        hex,
+        name: getColorName(hex),
+        count,
+      }));
+  }, [selectedFolderId, filteredAndSortedFiles]);
+
   // Keep the keyboard-driven selection scrolled into view. Deliberately an
   // effect keyed on the ids, NOT per-render ref callbacks: those re-run on
   // every commit and would snap a manually scrolled column back to the
@@ -3327,6 +3354,93 @@ export function FileManagerPage() {
                   <CheckSquare className="w-4 h-4 sm:mr-1" />
                   <span className="hidden sm:inline">{t('fileManager.selectAll')}</span>
                 </Button>
+              )}
+
+              {/* Folder filament colors summary (only inside a specific folder, never All Files) */}
+              {selectedFolderId !== null && folderFilamentColors.length > 0 && (
+                <div className="relative flex items-center">
+                  {folderFilamentColors.length <= 6 ? (
+                    <div
+                      className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-bambu-dark border border-bambu-dark-tertiary"
+                      title={folderFilamentColors.map((c) => `${c.name} (${c.hex})`).join(', ')}
+                    >
+                      <Palette className="w-3.5 h-3.5 text-bambu-gray shrink-0" />
+                      <div className="flex items-center gap-1">
+                        {folderFilamentColors.map((c) => (
+                          <span
+                            key={c.hex}
+                            className="w-4 h-4 rounded-full border border-white/25 shrink-0"
+                            style={{ backgroundColor: c.hex }}
+                            title={`${c.name} (${c.hex}) — ${c.count} file`}
+                          />
+                        ))}
+                      </div>
+                      <span className="text-[11px] text-bambu-gray ml-0.5">{folderFilamentColors.length} màu</span>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllFolderColors((prev) => !prev)}
+                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-bambu-dark border border-bambu-dark-tertiary hover:border-bambu-green/60 transition-colors"
+                        title="Bấm để xem tất cả màu in trong thư mục"
+                      >
+                        <Palette className="w-3.5 h-3.5 text-bambu-gray shrink-0" />
+                        <div className="flex items-center gap-1">
+                          {folderFilamentColors.slice(0, 6).map((c) => (
+                            <span
+                              key={c.hex}
+                              className="w-4 h-4 rounded-full border border-white/25 shrink-0"
+                              style={{ backgroundColor: c.hex }}
+                              title={`${c.name} (${c.hex}) — ${c.count} file`}
+                            />
+                          ))}
+                        </div>
+                        <span className="px-1.5 py-0.5 rounded bg-bambu-dark-tertiary text-[11px] font-medium text-white">
+                          +{folderFilamentColors.length - 6} ({folderFilamentColors.length} màu)
+                        </span>
+                      </button>
+
+                      {showAllFolderColors && (
+                        <div className="absolute left-0 top-full mt-2 w-72 sm:w-80 p-3 rounded-lg bg-bambu-dark-secondary border border-bambu-dark-tertiary shadow-xl z-30">
+                          <div className="flex items-center justify-between mb-2 pb-1.5 border-b border-bambu-dark-tertiary">
+                            <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                              <Palette className="w-3.5 h-3.5 text-bambu-green" />
+                              Tất cả màu trong thư mục ({folderFilamentColors.length})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowAllFolderColors(false)}
+                              className="p-0.5 text-bambu-gray hover:text-white"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <div className="max-h-64 overflow-y-auto grid grid-cols-1 gap-1.5">
+                            {folderFilamentColors.map((c) => (
+                              <div
+                                key={c.hex}
+                                className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-bambu-dark/70 text-xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className="w-4 h-4 rounded-full border border-white/25 shrink-0"
+                                    style={{ backgroundColor: c.hex }}
+                                  />
+                                  <span className="text-white truncate">{c.name}</span>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0 text-bambu-gray font-mono text-[11px]">
+                                  <span>{c.hex}</span>
+                                  <span className="text-white/70">×{c.count}</span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
               )}
 
               {selectedFiles.length > 0 && (

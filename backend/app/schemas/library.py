@@ -234,6 +234,7 @@ class FileListResponse(BaseModel):
     print_time_seconds: int | None = None
     filament_used_grams: float | None = None
     sliced_for_model: str | None = None
+    filament_colors: list[str] = []
 
     # Tags assigned to this file (#1268). Empty list when the file has none —
     # never null, so the FE can iterate without a guard.

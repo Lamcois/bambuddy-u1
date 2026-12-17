@@ -5,6 +5,7 @@ import base64
 import binascii
 import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -68,7 +69,7 @@ from backend.app.schemas.library import (
     ZipExtractResponse,
     ZipExtractResult,
 )
-from backend.app.schemas.slicer import SliceRequest, SliceResponse
+from backend.app.schemas.slicer import PresetRef, SliceRequest, SliceResponse
 from backend.app.services.archive import ThreeMFParser
 from backend.app.services.design_settings import (
     DesignOverride,
@@ -2132,6 +2133,32 @@ async def scan_external_folder(
 # ============ File Endpoints ============
 
 
+def _extract_filament_colors_from_metadata(meta: dict | None) -> list[str]:
+    """Normalize unique #RRGGBB filament colors from file_metadata."""
+    if not isinstance(meta, dict):
+        return []
+    raw_items: list[str] = []
+    fc_list = meta.get("filament_colors")
+    if isinstance(fc_list, list):
+        raw_items.extend(str(x) for x in fc_list if x)
+    fc_str = meta.get("filament_color")
+    if isinstance(fc_str, str) and fc_str.strip():
+        raw_items.extend(part.strip() for part in fc_str.split(",") if part.strip())
+
+    seen: set[str] = set()
+    colors: list[str] = []
+    for item in raw_items:
+        cleaned = item.strip().lstrip("#")
+        if len(cleaned) >= 6:
+            cleaned = cleaned[:6].upper()
+            if all(ch in "0123456789ABCDEF" for ch in cleaned):
+                hex_val = f"#{cleaned}"
+                if hex_val not in seen:
+                    seen.add(hex_val)
+                    colors.append(hex_val)
+    return colors
+
+
 @router.get("/files", response_model=list[FileListResponse])
 @router.get("/files/", response_model=list[FileListResponse])
 async def list_files(
@@ -2290,6 +2317,7 @@ async def list_files(
                 print_time_seconds=print_time,
                 filament_used_grams=filament_grams,
                 sliced_for_model=sliced_for_model,
+                filament_colors=_extract_filament_colors_from_metadata(f.file_metadata),
                 tags=[TagSummary(id=t.id, name=t.name) for t in f.tags],
                 variant_group_id=f.variant_group_id,
                 variant_count=variant_counts.get(f.variant_group_id, 0) if f.variant_group_id else 0,
@@ -4098,6 +4126,55 @@ def _slicer_rejection_message(error_text: str) -> str | None:
     return reason
 
 
+_NOZZLE_SUFFIX_RE = re.compile(r"\s*\(?\s*\d+(?:\.\d+)?\s*(?:mm\s*)?nozzle\s*\)?\s*$", re.IGNORECASE)
+
+
+def _normalize_printer_name(name: object) -> str:
+    """Case-fold a printer preset name and drop a leading ``# `` (user-copy marker)."""
+    if not isinstance(name, str):
+        return ""
+    return name.strip().lstrip("#").strip().casefold()
+
+
+def _embedded_printer_matches_choice(
+    embedded_printer: str | None,
+    printer_ref: PresetRef | None,
+    printer_profile_json: str | None,
+) -> bool:
+    """Whether the 3MF was prepared for the printer the user picked.
+
+    The embedded-settings fallback re-slices with the file's own printer. That
+    is only a fallback when it is the *same* printer; for a different one (a
+    Bambu A1 project sliced "for the Snapmaker U1") it silently produces G-code
+    for the source machine while the UI still shows the chosen one, and that
+    G-code would be sent to the wrong printer. An unknown embedded printer keeps
+    the old behaviour.
+    """
+    embedded = _normalize_printer_name(embedded_printer)
+    if not embedded:
+        return True
+    candidates: set[str] = set()
+    model = ""
+    if printer_ref is not None:
+        candidates.add(_normalize_printer_name(printer_ref.id))
+    if printer_profile_json:
+        try:
+            data = json.loads(printer_profile_json)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            for key in ("name", "inherits", "printer_settings_id"):
+                candidates.add(_normalize_printer_name(data.get(key)))
+            model = _normalize_printer_name(data.get("printer_model"))
+    candidates.discard("")
+    if embedded in candidates:
+        return True
+    embedded_model = _NOZZLE_SUFFIX_RE.sub("", embedded).strip()
+    if model and embedded_model == model:
+        return True
+    return any(_NOZZLE_SUFFIX_RE.sub("", c).strip() == embedded_model for c in candidates)
+
+
 async def _run_slicer_with_fallback(
     db: AsyncSession,
     *,
@@ -4536,6 +4613,28 @@ async def _run_slicer_with_fallback(
                 # user asked to slice as N, which reads as a Bambuddy bug
                 # rather than a slicer failure. Surface the error instead.
                 raise
+            embedded_printer: str | None = None
+            try:
+                with zipfile.ZipFile(io.BytesIO(primary_bytes)) as zf:
+                    embedded_printer = extract_embedded_presets_from_3mf(zf)["printer"]
+            except (zipfile.BadZipFile, OSError, KeyError):
+                embedded_printer = None
+            if not _embedded_printer_matches_choice(embedded_printer, request.printer_preset, presets.get("printer")):
+                logger.warning(
+                    "Slicer CLI failed on the --load-settings path for %s (%s); not retrying with embedded "
+                    "settings because the file targets %r, not the chosen printer",
+                    model_filename,
+                    exc,
+                    embedded_printer,
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Slicing for the chosen printer failed: {exc}. The file was prepared for "
+                        f"{embedded_printer}, so Bambuddy did not fall back to the file's own settings "
+                        "(that would produce G-code for a different printer)."
+                    ),
+                ) from exc
             logger.warning(
                 "Slicer CLI failed on the --load-settings path for %s (%s); retrying with embedded settings",
                 model_filename,
@@ -4579,6 +4678,11 @@ async def _run_slicer_with_fallback(
     finally:
         await service.close()
 
+    # A 3MF was asked for, but a Klipper printer's bridge may answer with plain
+    # G-code (accepted by the sidecar response check). Inspect what actually
+    # came back, not what was asked for.
+    result_is_3mf = bool(request.export_3mf) and result.content.startswith(b"PK\x03\x04")
+
     # Backstop for #2838. Only the standard tier, and only when the presets we
     # sent were actually used: there the sidecar resolved a bundled preset by
     # name and the bundle guarantees the start G-code, so its absence is a
@@ -4590,12 +4694,12 @@ async def _run_slicer_with_fallback(
         not used_embedded_settings
         and request.printer_preset is not None
         and request.printer_preset.source == "standard"
-        and start_gcode_is_missing(result.content, export_3mf=bool(request.export_3mf))
+        and start_gcode_is_missing(result.content, export_3mf=result_is_3mf)
     ):
         logger.error(
             "Slice for printer preset %r came back without start G-code (%s); refusing it",
             request.printer_preset.id,
-            "3mf" if request.export_3mf else "gcode",
+            "3mf" if result_is_3mf else "gcode",
         )
         raise HTTPException(status_code=502, detail=missing_start_gcode_message(request.printer_preset.id))
 
@@ -4607,7 +4711,7 @@ async def _run_slicer_with_fallback(
     # the embedded-settings path, which sends no filament profiles for the
     # bundle to resolve in the first place.
     if not used_embedded_settings:
-        unresolved = unresolved_filament_slots(result.content, export_3mf=bool(request.export_3mf))
+        unresolved = unresolved_filament_slots(result.content, export_3mf=result_is_3mf)
         if unresolved:
             logger.warning(
                 "%s",
