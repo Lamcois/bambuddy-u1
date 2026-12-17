@@ -1206,7 +1206,7 @@ function FileCard({ file, isSelected, onSelect, onDelete, onDownload, onPrint, o
 
       {/* Info */}
       <div className="p-3">
-        <h3 className="text-sm font-medium text-white truncate" title={file.print_name || file.filename}>
+        <h3 className="text-xs font-medium text-white leading-snug break-words [overflow-wrap:anywhere]" title={file.print_name || file.filename}>
           {file.print_name || file.filename}
         </h3>
         <div className="flex items-center gap-3 mt-1 text-xs text-bambu-gray">
@@ -1596,7 +1596,7 @@ function ColumnFileRow({ file, isSelected, isFocused, showModified, thumbnailVer
         )}
       </div>
       <div className="flex-1 min-w-0">
-        <div className="text-sm text-white truncate">{file.print_name || file.filename}</div>
+        <div className="text-sm text-white leading-snug break-words [overflow-wrap:anywhere]">{file.print_name || file.filename}</div>
         <div className="mt-0.5 flex items-center gap-2 text-xs text-bambu-gray">
           <span className={`px-1.5 py-px rounded font-medium ${fileTypeBadgeClass(file.file_type)}`}>
             {file.file_type.toUpperCase()}
