@@ -5,6 +5,7 @@ import {
   normalizeColor,
   normalizeColorForCompare,
   colorsAreSimilar,
+  colorDistance,
   filamentTypesCompatible,
   findNearestSimilar,
   formatSlotLabel,
@@ -291,6 +292,24 @@ function coloursMatch(loadedColor: string | undefined, requiredColor: string | u
   );
 }
 
+function findClosestByColor(
+  candidates: LoadedFilament[],
+  requiredColor: string | undefined,
+): LoadedFilament | undefined {
+  if (!normalizeColorForCompare(requiredColor) || candidates.length === 0) return undefined;
+  let best: LoadedFilament | undefined;
+  let bestDistance = Infinity;
+  for (const candidate of candidates) {
+    const distance = colorDistance(candidate.color, requiredColor);
+    if (distance === null) continue;
+    if (distance < bestDistance) {
+      best = candidate;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
 /**
  * Compare required filaments with loaded filaments (non-hook version).
  *
@@ -348,7 +367,7 @@ export function buildFilamentComparison(
     }
 
     // Auto-match: Find a loaded filament
-    // Priority: unique tray_info_idx match > exact color match > similar color match > type-only match
+    // Priority: exact/similar color (preferring matching tray_info_idx) > closest color > tray_info_idx > type-only
     // IMPORTANT: Exclude trays that are already assigned (manually or auto)
     const reqTrayInfoIdx = req.tray_info_idx || '';
 
@@ -373,69 +392,24 @@ export function buildFilamentComparison(
       );
     }
 
-    let idxMatch: LoadedFilament | undefined;
-    let exactMatch: LoadedFilament | undefined;
-    let similarMatch: LoadedFilament | undefined;
-    let typeOnlyMatch: LoadedFilament | undefined;
+    const typeCompatible = available.filter((f) => filamentTypesCompatible(f.type, req.type));
+    const idxTypeMatches = reqTrayInfoIdx
+      ? typeCompatible.filter((f) => f.trayInfoIdx === reqTrayInfoIdx)
+      : [];
+    const reqNormColor = normalizeColorForCompare(req.color);
 
-    // Check if tray_info_idx is unique among available trays
-    if (reqTrayInfoIdx) {
-      const idxMatches = available.filter((f) => f.trayInfoIdx === reqTrayInfoIdx);
-      if (idxMatches.length === 1) {
-        // Unique tray_info_idx - use it as definitive match
-        idxMatch = idxMatches[0];
-      } else if (idxMatches.length > 1) {
-        // Multiple trays with same tray_info_idx - use color matching among them
-        if (preferLowest) {
-          idxMatches.sort((a, b) =>
-            compareSortKeys(
-              preferLowestSortKey(a, inventoryByTrayId),
-              preferLowestSortKey(b, inventoryByTrayId),
-            ),
-          );
-        }
-        exactMatch = idxMatches.find(
-          (f) =>
-            filamentTypesCompatible(f.type, req.type) &&
-            normalizeColorForCompare(f.color) === normalizeColorForCompare(req.color)
-        );
-        if (!exactMatch) {
-          similarMatch = findNearestSimilar(
-            idxMatches.filter((f) => filamentTypesCompatible(f.type, req.type)),
-            req.color,
-            (f) => f.color,
-          );
-        }
-        if (!exactMatch && !similarMatch) {
-          typeOnlyMatch = idxMatches.find(
-            (f) => filamentTypesCompatible(f.type, req.type)
-          );
-        }
-      }
+    let loaded: LoadedFilament | undefined;
+    if (reqNormColor) {
+      loaded =
+        idxTypeMatches.find((f) => normalizeColorForCompare(f.color) === reqNormColor) ||
+        typeCompatible.find((f) => normalizeColorForCompare(f.color) === reqNormColor) ||
+        findNearestSimilar(idxTypeMatches, req.color, (f) => f.color) ||
+        findNearestSimilar(typeCompatible, req.color, (f) => f.color) ||
+        findClosestByColor(typeCompatible, req.color);
     }
-
-    // If no idx match, do standard type/color matching on all available trays
-    if (!idxMatch && !exactMatch && !similarMatch && !typeOnlyMatch) {
-      exactMatch = available.find(
-        (f) =>
-          filamentTypesCompatible(f.type, req.type) &&
-          normalizeColorForCompare(f.color) === normalizeColorForCompare(req.color)
-      );
-      if (!exactMatch) {
-        similarMatch = findNearestSimilar(
-          available.filter((f) => filamentTypesCompatible(f.type, req.type)),
-          req.color,
-          (f) => f.color,
-        );
-      }
-      if (!exactMatch && !similarMatch) {
-        typeOnlyMatch = available.find(
-          (f) => filamentTypesCompatible(f.type, req.type)
-        );
-      }
+    if (!loaded) {
+      loaded = idxTypeMatches[0] || typeCompatible[0] || undefined;
     }
-
-    const loaded = idxMatch || exactMatch || similarMatch || typeOnlyMatch || undefined;
 
     // Mark this tray as used so it won't be assigned to another slot
     if (loaded) {
