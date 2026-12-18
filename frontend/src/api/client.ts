@@ -5028,6 +5028,33 @@ export const api = {
       `/printers/${printerId}/home-axes?axes=${axes}`,
       { method: 'POST' }
     ),
+  startCalibration: (
+    printerId: number,
+    options: {
+      bed_leveling?: boolean;
+      vibration?: boolean;
+      motor_noise?: boolean;
+      nozzle_offset?: boolean;
+      high_temp_heatbed?: boolean;
+    }
+  ) => {
+    const params = new URLSearchParams();
+    if (options.bed_leveling) params.set('bed_leveling', 'true');
+    if (options.vibration) params.set('vibration', 'true');
+    if (options.motor_noise) params.set('motor_noise', 'true');
+    if (options.nozzle_offset) params.set('nozzle_offset', 'true');
+    if (options.high_temp_heatbed) params.set('high_temp_heatbed', 'true');
+    return request<{
+      success: boolean;
+      bed_leveling: boolean;
+      vibration: boolean;
+      motor_noise: boolean;
+      nozzle_offset: boolean;
+      high_temp_heatbed: boolean;
+    }>(`/printers/${printerId}/calibration?${params.toString()}`, {
+      method: 'POST',
+    });
+  },
 
   // Chamber Light Control
   setChamberLight: (printerId: number, on: boolean) =>

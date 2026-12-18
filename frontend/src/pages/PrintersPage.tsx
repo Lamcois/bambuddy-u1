@@ -2159,6 +2159,13 @@ function PrinterCard({
   const [showUploadForPrint, setShowUploadForPrint] = useState(false);
   const [showPrinterInfo, setShowPrinterInfo] = useState(false);
   const [showDiagnostic, setShowDiagnostic] = useState(false);
+  const [showCalibrationModal, setShowCalibrationModal] = useState(false);
+  const [calibOptions, setCalibOptions] = useState({
+    bed_leveling: true,
+    vibration: false,
+    motor_noise: false,
+    nozzle_offset: false,
+  });
   const closePrinterInfo = useCallback(() => setShowPrinterInfo(false), []);
   const [printAfterUpload, setPrintAfterUpload] = useState<{ id: number; filename: string } | null>(null);
   // AMS drying popover state: which AMS unit has the popover open
@@ -3096,6 +3103,16 @@ function PrinterCard({
     },
     onError: (error: Error) =>
       showToast(error.message || t('printers.toast.failedToSendCommand'), 'error'),
+  });
+
+  const calibrationMutation = useMutation({
+    mutationFn: () => api.startCalibration(printer.id, calibOptions),
+    onSuccess: () => {
+      showToast('Đã gửi lệnh Calibration tới máy in', 'success');
+      setShowCalibrationModal(false);
+    },
+    onError: (error: unknown) =>
+      showToast(error instanceof Error ? error.message : 'Lỗi gửi lệnh Calibration', 'error'),
   });
 
   // Plate detection setting mutation
@@ -5312,6 +5329,32 @@ function PrinterCard({
                         </div>
                       ))()}
 
+                      {/* Calibration (Bambu printers) */}
+                      {!isMoonraker && (() => {
+                        const canControl = hasPermission('printers:control');
+                        const disabled = !canControl || isPrinting || !status?.connected;
+                        return (
+                          <button
+                            onClick={() => setShowCalibrationModal(true)}
+                            disabled={disabled}
+                            className={`${iconControlClass} ${
+                              disabled
+                                ? 'bg-bambu-dark text-bambu-gray/50 cursor-not-allowed'
+                                : 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/20'
+                            }`}
+                            title={
+                              !canControl
+                                ? t('printers.permission.noControl')
+                                : isPrinting
+                                  ? 'Không thể Calibration khi đang in'
+                                  : 'Calibration (Bed Leveling / Vibration / Motor Noise)'
+                            }
+                          >
+                            <SlidersHorizontal className="w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)]" />
+                          </button>
+                        );
+                      })()}
+
                     </div>
 
                     {/* Right: Print Control Buttons */}
@@ -6946,6 +6989,115 @@ function PrinterCard({
           printerName={printer.name}
           onClose={() => setShowDiagnostic(false)}
         />
+      )}
+
+      {showCalibrationModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+          onClick={() => !calibrationMutation.isPending && setShowCalibrationModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-bambu-dark-tertiary bg-bambu-dark-secondary shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-bambu-dark-tertiary">
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-sm font-semibold text-white">
+                  Calibration — {printer.name}
+                </h3>
+              </div>
+              <button
+                onClick={() => !calibrationMutation.isPending && setShowCalibrationModal(false)}
+                className="p-1 rounded-lg text-bambu-gray hover:text-white hover:bg-bambu-dark-tertiary transition-colors"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3">
+              <div className="flex items-start gap-2 rounded-lg bg-amber-500/10 border border-amber-500/20 px-3 py-2 text-xs text-amber-300">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>Đảm bảo bàn in trống và đầu in sạch trước khi bắt đầu Calibration.</span>
+              </div>
+
+              <div className="space-y-2">
+                {[
+                  {
+                    key: 'bed_leveling' as const,
+                    title: 'Auto Bed Leveling',
+                    desc: 'Cân bằng bàn in tự động',
+                  },
+                  {
+                    key: 'vibration' as const,
+                    title: 'Vibration Compensation',
+                    desc: 'Bù rung động (Input Shaper)',
+                  },
+                  {
+                    key: 'motor_noise' as const,
+                    title: 'Motor Noise Cancellation',
+                    desc: 'Khử ồn động cơ',
+                  },
+                  ...(printer.nozzle_count === 2 || status?.temperatures?.nozzle_2 !== undefined
+                    ? [
+                        {
+                          key: 'nozzle_offset' as const,
+                          title: 'Nozzle Offset Calibration',
+                          desc: 'Hiệu chỉnh lệch đầu in đôi',
+                        },
+                      ]
+                    : []),
+                ].map((opt) => (
+                  <label
+                    key={opt.key}
+                    className="flex items-start gap-3 p-2.5 rounded-lg border border-bambu-dark-tertiary bg-bambu-dark/60 hover:bg-bambu-dark-tertiary/40 cursor-pointer transition-colors"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={calibOptions[opt.key]}
+                      onChange={(e) =>
+                        setCalibOptions((prev) => ({
+                          ...prev,
+                          [opt.key]: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-bambu-gray accent-emerald-500"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-white">{opt.title}</div>
+                      <div className="text-xs text-bambu-gray">{opt.desc}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-bambu-dark-tertiary bg-bambu-dark/40">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={calibrationMutation.isPending}
+                onClick={() => setShowCalibrationModal(false)}
+              >
+                Hủy
+              </Button>
+              <Button
+                size="sm"
+                disabled={
+                  calibrationMutation.isPending ||
+                  (!calibOptions.bed_leveling &&
+                    !calibOptions.vibration &&
+                    !calibOptions.motor_noise &&
+                    !calibOptions.nozzle_offset)
+                }
+                onClick={() => calibrationMutation.mutate()}
+              >
+                {calibrationMutation.isPending ? 'Đang gửi...' : 'Bắt đầu Calibration'}
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
 
       {showPrinterInfo && (
